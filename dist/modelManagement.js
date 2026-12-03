@@ -230,6 +230,38 @@ function parseModels(data, provider) {
         return true;
     });
 }
+const UPSTREAM_REPO = 'vahapogut/antigravity-add-model';
+const UPSTREAM_BRANCH = 'main';
+const UPSTREAM_BASE_COMMIT = '0c5a962';
+const UPSTREAM_COMMIT_API_URL = `https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}`;
+const UPSTREAM_REPO_URL = `https://github.com/${UPSTREAM_REPO}`;
+let cachedLocalPackageVersion;
+function readLocalPackageVersion() {
+    if (cachedLocalPackageVersion)
+        return cachedLocalPackageVersion;
+    try {
+        const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+        cachedLocalPackageVersion = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '2.0.1';
+    }
+    catch {
+        cachedLocalPackageVersion = '2.0.1';
+    }
+    return cachedLocalPackageVersion;
+}
+function isAllowedUpstreamUrl(rawUrl) {
+    try {
+        const url = checkedUrl(rawUrl);
+        const allowedPrefix = `/${UPSTREAM_REPO}`;
+        if (url.origin !== 'https://github.com' ||
+            (url.pathname !== allowedPrefix && !url.pathname.startsWith(`${allowedPrefix}/`))) {
+            return null;
+        }
+        return url;
+    }
+    catch {
+        return null;
+    }
+}
 function createModelManager(directory, codec, openExternal, overrides = {}) {
     const dependencies = {
         loginGoogleAccount: googleOAuth_1.loginGoogleAccount,
@@ -237,6 +269,8 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
         fetchGoogleQuota: googleAccounts_1.fetchGoogleQuota,
         prepareGoogleAccount: googleOnboarding_1.prepareGoogleAccount,
         now: Date.now,
+        upstreamCommitUrl: UPSTREAM_COMMIT_API_URL,
+        upstreamBaseCommit: UPSTREAM_BASE_COMMIT,
         ...overrides,
     };
     const pending = new Map();
@@ -568,7 +602,16 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                 throw new Error('This model is configured without reasoning support');
             const names = new Set(store.list().map((model) => model.name));
             const format = (0, providers_1.resolveApiFormat)(source.provider, source.apiFormat);
-            const copies = ['low', 'medium', 'high'].map((effort, index) => {
+            const declared = Array.isArray(source.supportedReasoningEfforts)
+                ? source.supportedReasoningEfforts.filter((effort) => typeof effort === 'string')
+                : undefined;
+            let efforts = ['low', 'medium', 'high'];
+            if (format === 'openai' && declared) {
+                efforts = declared.filter((effort) => effort !== 'none').slice(0, 3);
+                if (efforts.length === 0)
+                    throw new Error('This model does not declare any enabled reasoning effort. Add at least one supported level other than none before creating variants.');
+            }
+            const copies = efforts.map((effort, index) => {
                 let target = `${name}-${effort}`;
                 let suffix = 2;
                 while (names.has(target))
@@ -579,7 +622,7 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                     name: target,
                     copyFrom: name,
                     displayName: `${source.displayName || source.externalModelName || source.name} (${effort})`,
-                    reasoningEffort: effort,
+                    reasoningEffort: !declared || declared.includes(effort) ? effort : undefined,
                 };
                 if (format !== 'openai') {
                     const budget = [1024, 4096, 8192][index];
@@ -864,6 +907,56 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
             if (!connection.dashboardUrl)
                 throw new Error('Set the dashboard URL first');
             await openExternal(checkedUrl(connection.dashboardUrl).toString());
+            return { success: true };
+        },
+        async checkUpstreamUpdate() {
+            const response = await requestJson(dependencies.upstreamCommitUrl, {
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'antigravity-add-model',
+            });
+            if (response.status !== 200) {
+                throw new Error(response.status === 403
+                    ? 'GitHub API rate limit reached. Try again later.'
+                    : `GitHub update check failed (HTTP ${response.status}).`);
+            }
+            const payload = response.data;
+            const sha = typeof payload?.sha === 'string' ? payload.sha.trim() : '';
+            if (!/^[a-f0-9]{7,40}$/i.test(sha)) {
+                throw new Error('GitHub returned an unexpected commit response.');
+            }
+            const shortSha = sha.slice(0, 7);
+            const baseCommit = dependencies.upstreamBaseCommit;
+            const rawMessage = typeof payload.commit?.message === 'string' ? payload.commit.message : '';
+            const latestMessage = rawMessage.split(/\r?\n/, 1)[0]?.trim() || 'Latest commit on main';
+            const latestDate = typeof payload.commit?.committer?.date === 'string'
+                ? payload.commit.committer.date
+                : typeof payload.commit?.author?.date === 'string'
+                    ? payload.commit.author.date
+                    : '';
+            const validatedCommitUrl = typeof payload.html_url === 'string' ? isAllowedUpstreamUrl(payload.html_url) : null;
+            const commitUrl = validatedCommitUrl ? validatedCommitUrl.toString() : `${UPSTREAM_REPO_URL}/commit/${sha}`;
+            return {
+                success: true,
+                repo: UPSTREAM_REPO,
+                branch: UPSTREAM_BRANCH,
+                currentVersion: readLocalPackageVersion(),
+                currentCommit: baseCommit,
+                latestCommit: shortSha,
+                latestCommitFull: sha,
+                latestMessage,
+                latestDate,
+                commitUrl,
+                compareUrl: `${UPSTREAM_REPO_URL}/compare/${baseCommit}...${UPSTREAM_BRANCH}`,
+                repoUrl: UPSTREAM_REPO_URL,
+                upToDate: sha.toLowerCase().startsWith(baseCommit.toLowerCase()),
+            };
+        },
+        async openUpstreamUrl(targetUrl) {
+            const url = isAllowedUpstreamUrl(targetUrl);
+            if (!url) {
+                throw new Error(`Only ${UPSTREAM_REPO} GitHub URLs are allowed`);
+            }
+            await openExternal(url.toString());
             return { success: true };
         },
     };

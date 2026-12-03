@@ -45,6 +45,7 @@ const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
 const schemaValidator_1 = require("./schemaValidator");
+const providers_1 = require("./providers");
 function object(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         throw new Error('Expected an object');
@@ -303,6 +304,29 @@ class ModelStore {
             if (Array.isArray(model.fallbackModels))
                 model.fallbackModels = model.fallbackModels.filter((item) => item !== name);
         }
+        writeJsonAtomic(this.filename, { models });
+    }
+    setReasoningEffort(target, effort) {
+        if (!target || typeof target.name !== 'string')
+            throw new Error('Invalid model target');
+        const models = this.read();
+        const index = models.findIndex((model) => model.name === target.name);
+        const model = models[index];
+        if (!model ||
+            model.enabled === false ||
+            model.supportsThinking === false ||
+            model.provider !== target.provider ||
+            model.apiUrl !== target.apiUrl ||
+            model.externalModelName !== target.externalModelName ||
+            model.apiFormat !== target.apiFormat ||
+            (model.apiFormat || (0, providers_1.resolveApiFormat)(model.provider)) !== 'openai') {
+            throw new Error('The selected model changed or is unavailable');
+        }
+        const updated = { ...model, reasoningEffort: effort };
+        const result = (0, schemaValidator_1.validateCustomModel)(updated);
+        if (!result.valid)
+            throw new Error(result.error);
+        models[index] = updated;
         writeJsonAtomic(this.filename, { models });
     }
     import(payload) {

@@ -41,6 +41,8 @@ export declare function createModelManager(directory: string, codec: SecretCodec
     fetchGoogleQuota: typeof fetchGoogleQuota;
     prepareGoogleAccount: typeof prepareGoogleAccount;
     now: () => number;
+    upstreamCommitUrl: string;
+    upstreamBaseCommit: string;
 }>): {
     store: ModelStore;
     saveModel: (model: ModelEntry) => {
@@ -182,6 +184,24 @@ export declare function createModelManager(directory: string, codec: SecretCodec
         count: number;
     }>;
     openDashboard(): Promise<{
+        success: boolean;
+    }>;
+    checkUpstreamUpdate(): Promise<{
+        success: boolean;
+        repo: string;
+        branch: string;
+        currentVersion: string;
+        currentCommit: string;
+        latestCommit: string;
+        latestCommitFull: string;
+        latestMessage: string;
+        latestDate: string;
+        commitUrl: string;
+        compareUrl: string;
+        repoUrl: string;
+        upToDate: boolean;
+    }>;
+    openUpstreamUrl(targetUrl: string): Promise<{
         success: boolean;
     }>;
 };

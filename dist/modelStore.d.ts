@@ -1,3 +1,10 @@
+export interface ReasoningEffortTarget {
+    name: string;
+    provider?: string;
+    apiUrl?: string;
+    externalModelName?: string;
+    apiFormat?: string;
+}
 export interface ModelEntry {
     name: string;
     provider: string;
@@ -36,6 +43,7 @@ export declare class ModelStore {
         copyFrom?: string;
     }): void;
     delete(name: string): void;
+    setReasoningEffort(target: ReasoningEffortTarget, effort: string | undefined): void;
     import(payload: unknown): number;
     export(): {
         version: number;
