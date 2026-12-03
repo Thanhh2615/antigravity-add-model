@@ -3,6 +3,15 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { validateCustomModel } from './schemaValidator';
+import { resolveApiFormat } from './providers';
+
+export interface ReasoningEffortTarget {
+  name: string;
+  provider?: string;
+  apiUrl?: string;
+  externalModelName?: string;
+  apiFormat?: string;
+}
 
 export interface ModelEntry {
   name: string;
@@ -265,6 +274,30 @@ export class ModelStore {
       if (Array.isArray(model.fallbackModels))
         model.fallbackModels = model.fallbackModels.filter((item) => item !== name);
     }
+    writeJsonAtomic(this.filename, { models });
+  }
+
+  setReasoningEffort(target: ReasoningEffortTarget, effort: string | undefined): void {
+    if (!target || typeof target.name !== 'string') throw new Error('Invalid model target');
+    const models = this.read();
+    const index = models.findIndex((model) => model.name === target.name);
+    const model = models[index];
+    if (
+      !model ||
+      model.enabled === false ||
+      model.supportsThinking === false ||
+      model.provider !== target.provider ||
+      model.apiUrl !== target.apiUrl ||
+      model.externalModelName !== target.externalModelName ||
+      model.apiFormat !== target.apiFormat ||
+      (model.apiFormat || resolveApiFormat(model.provider)) !== 'openai'
+    ) {
+      throw new Error('The selected model changed or is unavailable');
+    }
+    const updated: ModelEntry = { ...model, reasoningEffort: effort };
+    const result = validateCustomModel(updated);
+    if (!result.valid) throw new Error(result.error);
+    models[index] = updated;
     writeJsonAtomic(this.filename, { models });
   }
 

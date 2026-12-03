@@ -29,7 +29,7 @@ export interface CustomModel {
   nativeRoles?: import('./proxy/modelCatalog').NativeModelRole[];
   apiFormat?: import('./providers').ApiFormat;
   fallbackModels?: string[];
-  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   compactionReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   compactionThresholdPercent?: number;
   thinkingBudget?: number;

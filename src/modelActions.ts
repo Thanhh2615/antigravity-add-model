@@ -66,6 +66,25 @@ export function createModelActions(
         .sort((a, b) => rank(a.name) - rank(b.name));
     },
     'storage:save-custom-model': manager.saveModel,
+    'storage:set-model-reasoning-effort': (target: unknown, effort: unknown) => {
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        throw new Error('Invalid model target');
+      }
+      if (effort !== undefined && effort !== null && typeof effort !== 'string') {
+        throw new Error('Invalid reasoningEffort');
+      }
+      const normalizedEffort = typeof effort === 'string' ? effort : undefined;
+      manager.store.setReasoningEffort(
+        target as Parameters<typeof manager.store.setReasoningEffort>[0],
+        normalizedEffort,
+      );
+      return { success: true };
+    },
+    'storage:check-upstream-update': manager.checkUpstreamUpdate,
+    'storage:open-upstream-url': (url: unknown) => {
+      if (typeof url !== 'string' || !url.trim()) throw new Error('Invalid upstream URL');
+      return manager.openUpstreamUrl(url);
+    },
     'storage:delete-custom-model': (name: string) => {
       manager.store.delete(name);
       return { success: true };

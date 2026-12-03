@@ -1558,3 +1558,77 @@ describe('authenticated gateway integration', () => {
     await expect(manager.discoverModels(manager.store.list()[0])).rejects.toThrow('cannot be decrypted');
   });
 });
+
+describe('reasoning effort persistence and upstream update check', () => {
+  it('persists OpenAI reasoning effort updates via setReasoningEffort and validates declared efforts', () => {
+    const { manager } = setup();
+    manager.saveModel({
+      ...entry,
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'ultra'],
+      defaultReasoningEffort: 'low',
+      reasoningEffort: 'low',
+    });
+    manager.store.setReasoningEffort(
+      {
+        name: entry.name,
+        provider: entry.provider,
+        apiUrl: entry.apiUrl,
+        externalModelName: entry.externalModelName,
+      },
+      'ultra',
+    );
+    expect(manager.store.list()[0].reasoningEffort).toBe('ultra');
+    expect(() =>
+      manager.store.setReasoningEffort(
+        {
+          name: entry.name,
+          provider: entry.provider,
+          apiUrl: entry.apiUrl,
+          externalModelName: entry.externalModelName,
+        },
+        'minimal',
+      ),
+    ).toThrow(/supportedReasoningEfforts/);
+  });
+
+  it('checks vahapogut/antigravity-add-model main branch commits and restricts openUpstreamUrl', async () => {
+    const opened: string[] = [];
+    const upstreamUrl = await server((req, res) => {
+      expect(req.url).toBe('/repos/vahapogut/antigravity-add-model/commits/main');
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          sha: 'def4567890abcdef1234567890abcdef12345678',
+          html_url: 'https://github.com/vahapogut/antigravity-add-model/commit/def4567890abcdef1234567890abcdef12345678',
+          commit: {
+            message: 'feat: upstream update\n\nmore details',
+            committer: { date: '2026-12-03T01:00:00Z' },
+          },
+        }),
+      );
+    });
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'model-management-'));
+    directories.push(directory);
+    const manager = createModelManager(directory, codec, async (url) => {
+      opened.push(url);
+    }, { upstreamCommitUrl: `${upstreamUrl}/repos/vahapogut/antigravity-add-model/commits/main` });
+
+    const result = await manager.checkUpstreamUpdate();
+    expect(result).toMatchObject({
+      success: true,
+      repo: 'vahapogut/antigravity-add-model',
+      branch: 'main',
+      latestCommit: 'def4567',
+      latestMessage: 'feat: upstream update',
+      upToDate: false,
+    });
+    await expect(
+      manager.openUpstreamUrl('https://github.com/vahapogut/antigravity-add-model/compare/0c5a962...main'),
+    ).resolves.toEqual({ success: true });
+    expect(opened).toEqual(['https://github.com/vahapogut/antigravity-add-model/compare/0c5a962...main']);
+    await expect(manager.openUpstreamUrl('https://evil.example/phish')).rejects.toThrow(/vahapogut\/antigravity-add-model/);
+    await expect(
+      manager.openUpstreamUrl('https://github.com:8443/vahapogut/antigravity-add-model'),
+    ).rejects.toThrow(/vahapogut\/antigravity-add-model/);
+  });
+});

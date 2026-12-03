@@ -14,6 +14,9 @@
 import { PROVIDERS, workersAiAccountPath } from './providers';
 import { COMPACTION_TOKEN_RESERVE, NATIVE_DEFAULT_CHECKPOINT_THRESHOLD, detectModelCapabilities } from './proxy/modelUtils';
 
+const NORMAL_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const COMPACTION_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+
 interface ValidationResult {
   valid: boolean;
   error?: string;
@@ -148,15 +151,43 @@ export function validateCustomModel(model: unknown): ValidationResult {
     if (m[field] !== undefined && typeof m[field] !== 'boolean') return { valid: false, error: `${field} must be a boolean` };
   }
   for (const field of ['reasoningEffort', 'compactionReasoningEffort']) {
-    // 'max' is a valid provider effort (e.g. Meta Muse) for normal requests.
-    // Compaction stays restricted: its token-budget map has no entry for 'max'.
-    const allowed =
-      field === 'reasoningEffort'
-        ? ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-        : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+    const allowed: readonly string[] =
+      field === 'reasoningEffort' ? NORMAL_REASONING_EFFORTS : COMPACTION_REASONING_EFFORTS;
     if (m[field] !== undefined && !allowed.includes(m[field] as string)) {
       return { valid: false, error: `Invalid ${field}` };
     }
+  }
+  const supportedEfforts = m.supportedReasoningEfforts;
+  if (supportedEfforts !== undefined) {
+    if (
+      !Array.isArray(supportedEfforts) ||
+      supportedEfforts.length < 1 ||
+      supportedEfforts.length > NORMAL_REASONING_EFFORTS.length ||
+      supportedEfforts.some(
+        (effort) => typeof effort !== 'string' || !(NORMAL_REASONING_EFFORTS as readonly string[]).includes(effort),
+      ) ||
+      new Set(supportedEfforts).size !== supportedEfforts.length
+    ) {
+      return { valid: false, error: 'supportedReasoningEfforts must contain 1 to 8 unique reasoning efforts' };
+    }
+  }
+  if (m.defaultReasoningEffort !== undefined) {
+    if (
+      typeof m.defaultReasoningEffort !== 'string' ||
+      !(NORMAL_REASONING_EFFORTS as readonly string[]).includes(m.defaultReasoningEffort)
+    ) {
+      return { valid: false, error: 'Invalid defaultReasoningEffort' };
+    }
+    if (Array.isArray(supportedEfforts) && !supportedEfforts.includes(m.defaultReasoningEffort)) {
+      return { valid: false, error: 'defaultReasoningEffort must be included in supportedReasoningEfforts' };
+    }
+  }
+  if (
+    m.reasoningEffort !== undefined &&
+    Array.isArray(supportedEfforts) &&
+    !supportedEfforts.includes(m.reasoningEffort)
+  ) {
+    return { valid: false, error: 'reasoningEffort must be included in supportedReasoningEfforts' };
   }
   for (const field of ['contextWindow', 'maxOutputTokens', 'thinkingBudget', 'timeout', 'idleTimeout', 'retryBudgetMs', 'maxRetries']) {
     const value = m[field];

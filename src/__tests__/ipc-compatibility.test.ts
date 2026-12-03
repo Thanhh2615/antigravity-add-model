@@ -253,6 +253,9 @@ describe('standalone custom model addon', () => {
     expect([...fixture.handlers.keys()]).toEqual([
       'storage:get-custom-models',
       'storage:save-custom-model',
+      'storage:set-model-reasoning-effort',
+      'storage:check-upstream-update',
+      'storage:open-upstream-url',
       'storage:delete-custom-model',
       'storage:test-model-connection',
       'storage:test-model-generation',
@@ -321,5 +324,42 @@ describe('standalone custom model addon', () => {
         provider: 'openai',
       }),
     ).resolves.toMatchObject({ success: false, error: expect.stringContaining('HTTP(S)') });
+  });
+
+  it('persists and clears reasoningEffort via both undefined and JSON-serialized null', async () => {
+    const fixture = createFixture(true);
+    const model = {
+      name: 'models/codex-rpc',
+      displayName: 'Codex RPC',
+      provider: 'openai',
+      apiUrl: 'https://provider.example/v1',
+      apiKey: 'secret-long-api-key',
+      externalModelName: 'codex-rpc',
+      reasoningEffort: 'low',
+    };
+    await expect(fixture.invoke('storage:save-custom-model', { ...model })).resolves.toEqual({ success: true });
+
+    await expect(
+      fixture.invoke('storage:set-model-reasoning-effort', { name: model.name, provider: 'openai', apiUrl: model.apiUrl, externalModelName: model.externalModelName }, 'high'),
+    ).resolves.toEqual({ success: true });
+    let saved = (await fixture.invoke('storage:get-custom-models')) as Array<typeof model>;
+    expect(saved[0].reasoningEffort).toBe('high');
+
+    // Standalone JSON HTTP RPC serializes `undefined` as `null` when clearing effort back to Default.
+    await expect(
+      fixture.invoke('storage:set-model-reasoning-effort', { name: model.name, provider: 'openai', apiUrl: model.apiUrl, externalModelName: model.externalModelName }, null),
+    ).resolves.toEqual({ success: true });
+    saved = (await fixture.invoke('storage:get-custom-models')) as Array<typeof model>;
+    expect(saved[0].reasoningEffort).toBeUndefined();
+
+    // Direct Electron IPC passes `undefined` when clearing effort back to Default.
+    await expect(
+      fixture.invoke('storage:set-model-reasoning-effort', { name: model.name, provider: 'openai', apiUrl: model.apiUrl, externalModelName: model.externalModelName }, 'medium'),
+    ).resolves.toEqual({ success: true });
+    await expect(
+      fixture.invoke('storage:set-model-reasoning-effort', { name: model.name, provider: 'openai', apiUrl: model.apiUrl, externalModelName: model.externalModelName }, undefined),
+    ).resolves.toEqual({ success: true });
+    saved = (await fixture.invoke('storage:get-custom-models')) as Array<typeof model>;
+    expect(saved[0].reasoningEffort).toBeUndefined();
   });
 });
