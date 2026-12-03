@@ -260,6 +260,20 @@ describe('mergeOrchestratorModelRoles', () => {
     expect(parsed.executors).toEqual(['gemini-4-hydrogen', 'custom-exec']);
   });
 
+  it('keeps exact opted-in IDs without generating stripped effort-suffix aliases', () => {
+    const upstream = sampleResponse();
+    const merged = mergeOrchestratorModelRoles(upstream, {
+      orchestrators: ['custom-gpt-6-2-high'],
+      executors: ['custom-deepseek-max'],
+    });
+    expect(merged.changed).toBe(true);
+    const parsed = JSON.parse((merged.payload as { flags: Record<string, unknown>[] }).flags[1].stringValue as string);
+    expect(parsed.orchestrators).toEqual(['gemini-4-neon', 'claude-opus-5-5', 'custom-gpt-6-2-high']);
+    expect(parsed.orchestrators).not.toContain('custom-gpt-6-2');
+    expect(parsed.executors).toEqual(['gemini-4-hydrogen', 'custom-deepseek-max']);
+    expect(parsed.executors).not.toContain('custom-deepseek');
+  });
+
   it('leaves response unchanged when flag is missing, malformed, or response has unexpected shape', () => {
     const roles = { orchestrators: ['custom-a'], executors: ['custom-b'] };
     const cases: unknown[] = [
@@ -504,4 +518,58 @@ describe('Cloud Code /v1internal:listExperiments proxy boundary', () => {
       expect(result.body.toString('utf8')).toBe(expected.body);
     }
   });
+
+  it.each(['boolValue', 'bool_value'] as const)(
+    'never mutates use-aicode-mendel (%s), native-swarm-suggested-models, or policy flags',
+    async (boolKey) => {
+      const swarmFlagValue = JSON.stringify({
+        models: [{ name: 'gemini-4-neon', notes: 'Native default' }],
+        quotaBuckets: { default: 'standard' },
+      });
+      const upstreamPayload = {
+        flags: [
+          { name: 'use-aicode-mendel', [boolKey]: true },
+          {
+            name: 'orchestrator-model-roles',
+            stringValue: JSON.stringify({ orchestrators: ['gemini-4-neon'], executors: ['gemini-4-hydrogen'] }),
+          },
+          { name: 'native-swarm-suggested-models', stringValue: swarmFlagValue },
+          { name: 'host-approval-policy', stringValue: 'strict' },
+        ],
+      };
+      const upstream = await serve((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(upstreamPayload));
+        });
+      });
+      const proxy = await proxyFixture(upstream, [
+        makeModel('models/orch-high', 'gpt-6-2-high', { nativeRoles: ['orchestrator'] }),
+        makeModel('models/ordinary', 'ordinary-worker'),
+      ]);
+
+      const result = await post(`${proxy.url}/v1internal:listExperiments`);
+      expect(result.status).toBe(200);
+      const parsed = JSON.parse(result.body.toString('utf8')) as { flags: Record<string, unknown>[] };
+      expect(parsed.flags.find((flag) => flag.name === 'use-aicode-mendel')).toEqual({
+        name: 'use-aicode-mendel',
+        [boolKey]: true,
+      });
+      expect(parsed.flags.find((flag) => flag.name === 'native-swarm-suggested-models')).toEqual({
+        name: 'native-swarm-suggested-models',
+        stringValue: swarmFlagValue,
+      });
+      expect(parsed.flags.find((flag) => flag.name === 'host-approval-policy')).toEqual({
+        name: 'host-approval-policy',
+        stringValue: 'strict',
+      });
+      const roles = JSON.parse(
+        parsed.flags.find((flag) => flag.name === 'orchestrator-model-roles')?.stringValue as string,
+      ) as { orchestrators: string[]; executors: string[] };
+      expect(roles.orchestrators).toEqual(['gemini-4-neon', 'custom-gpt-6-2-high']);
+      expect(roles.orchestrators).not.toContain('custom-gpt-6-2');
+      expect(roles.executors).toEqual(['gemini-4-hydrogen']);
+    },
+  );
 });

@@ -128,4 +128,44 @@ describe('per-model system prompt (issue #36)', () => {
     expect(JSON.stringify(captured[1].messages)).toContain('FALLBACK_PROMPT');
     expect(JSON.stringify(captured[1].messages)).not.toContain('PRIMARY_PROMPT');
   });
+
+  it('preserves full IDE system instructions, user rules, quoted tags, and custom systemPrompt intact', async () => {
+    const captured: Record<string, unknown>[] = [];
+    const upstream = await serve(async (req, res) => {
+      captured.push(await readBody(req));
+      openaiSuccess(res);
+    });
+    const complexInstruction = [
+      'CORE_POLICY_AND_TOOL_RULES',
+      '<slash_commands>Use /plan before risky changes.</slash_commands>',
+      '<featured_plugins>Example plugin shelf</featured_plugins>',
+      '<user_rules>Never drop ```xml\n<featured_plugins>quoted</featured_plugins>\n``` or unclosed <slash_commands markers.</user_rules>',
+      '<skills>Follow repo standards.</skills>',
+    ].join('\n\n');
+    const config = model({ apiUrl: upstream, systemPrompt: 'CUSTOM_USER_PROMPT' });
+    const proxy = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        config,
+        {
+          systemInstruction: { parts: [{ text: complexInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
+        },
+        false,
+        [config],
+        false,
+      );
+    });
+    expect((await fetch(proxy)).status).toBe(200);
+    const systemContent = (captured[0].messages as { role: string; content: string }[])[0].content;
+    expect(systemContent).toContain('CORE_POLICY_AND_TOOL_RULES');
+    expect(systemContent).toContain('<slash_commands>Use /plan before risky changes.</slash_commands>');
+    expect(systemContent).toContain('<featured_plugins>Example plugin shelf</featured_plugins>');
+    expect(systemContent).toContain('<user_rules>Never drop ```xml\n<featured_plugins>quoted</featured_plugins>\n``` or unclosed <slash_commands markers.</user_rules>');
+    expect(systemContent).toContain('<skills>Follow repo standards.</skills>');
+    expect(systemContent).toContain('CUSTOM_USER_PROMPT');
+    expect(systemContent.indexOf('<skills>Follow repo standards.</skills>')).toBeLessThan(
+      systemContent.indexOf('CUSTOM_USER_PROMPT'),
+    );
+  });
 });

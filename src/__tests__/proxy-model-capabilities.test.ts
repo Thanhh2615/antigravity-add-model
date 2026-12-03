@@ -429,4 +429,45 @@ describe('IDE Cloud Code catalog and picker groups', () => {
       }
     },
   );
+
+  it('never inherits native experiment maps, prompt/capability flags, or injects plan-execute-config', () => {
+    const native = {
+      displayName: 'Gemini 4 Neon',
+      model: 'MODEL_PLACEHOLDER_M40',
+      modelExperimentIds: ['exp-1', 'exp-2'],
+      ignoreExperimentNames: ['legacy-flag'],
+      promptTemplaterType: 'TEMPLATE_V2',
+      toolFormatterType: 'NATIVE_TOOLS',
+      supportsCumulativeContext: true,
+      supportsRawThinking: true,
+      supportsAdaptiveThinking: true,
+      modelExperiments: {
+        experiments: {
+          'generic-system-prompt': { boolValue: true },
+          'plan-execute-config': { stringValue: '{"executionModel":"gemini-4-hydrogen"}' },
+        },
+      },
+    };
+    const response = requestModels(
+      '/v1internal:fetchAvailableModels',
+      { defaultAgentModelId: 'gemini-4-neon', models: { 'gemini-4-neon': native } },
+      undefined,
+      { compactionThresholdPercent: 80, contextWindow: 85000, maxOutputTokens: 8192 },
+    );
+    expect(response.models['gemini-4-neon']).toEqual(native);
+    for (const id of customIds(response)) {
+      const entry = response.models[id];
+      expect(entry).not.toHaveProperty('modelExperimentIds');
+      expect(entry).not.toHaveProperty('ignoreExperimentNames');
+      expect(entry).not.toHaveProperty('promptTemplaterType');
+      expect(entry).not.toHaveProperty('toolFormatterType');
+      expect(entry).not.toHaveProperty('supportsCumulativeContext');
+      expect(entry).not.toHaveProperty('supportsRawThinking');
+      expect(entry).not.toHaveProperty('supportsAdaptiveThinking');
+      const experiments = entry.modelExperiments?.experiments ?? {};
+      expect(experiments).not.toHaveProperty('generic-system-prompt');
+      expect(experiments).not.toHaveProperty('plan-execute-config');
+      expect(experiments).toHaveProperty('CASCADE_USE_EXPERIMENT_CHECKPOINTER');
+    }
+  });
 });
