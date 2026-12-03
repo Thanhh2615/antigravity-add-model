@@ -70,6 +70,28 @@ async function fixture(
       else models[index] = structuredClone(entry);
       return { success: true };
     },
+    'storage:set-model-reasoning-effort': (target, effort) => {
+      const entry = models.find((value) => value.name === target?.name);
+      if (!entry) return { success: false, error: 'Model not found' };
+      if (effort) entry.reasoningEffort = effort;
+      else delete entry.reasoningEffort;
+      return { success: true };
+    },
+    'storage:check-upstream-update': () => ({
+      success: true,
+      repo: 'vahapogut/antigravity-add-model',
+      branch: 'main',
+      currentVersion: '2.0.1',
+      currentCommit: '0c5a962',
+      latestCommit: '0c5a962',
+      latestCommitFull: '0c5a962000000000000000000000000000000000',
+      latestMessage: 'Merge pull request #83',
+      latestDate: '2026-11-30T20:56:38Z',
+      commitUrl: 'https://github.com/vahapogut/antigravity-add-model/commit/0c5a962000000000000000000000000000000000',
+      compareUrl: 'https://github.com/vahapogut/antigravity-add-model/compare/0c5a962...main',
+      upToDate: true,
+    }),
+    'storage:open-upstream-url': () => ({ success: true }),
     'storage:delete-custom-model': (name) => {
       models = models.filter((entry) => entry.name !== name);
       return { success: true };
@@ -1583,5 +1605,604 @@ describe('Google fleet and native picker search', () => {
     submenu.innerHTML='<span>Model</span><button>Gemini</button><button>View Usage</button>';
     f.document.body.append(submenu); await new Promise(done=>setTimeout(done,250));
     expect(submenu.querySelector('.agy-model-search-input')).toBeNull();
+  });
+
+  it('matches native model picker row icons, hides duplicate chevron on selected row, and renders native Thinking effort submenu', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-astra',
+      displayName: 'Codex 6.2 Astra',
+      externalModelName: 'codex-6.2-astra',
+      reasoningEffort: 'low',
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    };
+    const deepseekModel = {
+      ...model,
+      name: 'models/deepseek-flash',
+      displayName: 'DeepSeek V4.1 Flash',
+      externalModelName: 'deepseek-v4.1-flash',
+      reasoningEffort: 'low',
+    };
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [codexModel, deepseekModel]);
+    await settle();
+
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.style.borderRadius = '12px';
+    menu.style.backgroundColor = 'rgb(20, 20, 22)';
+    menu.style.fontSize = '16px';
+    menu.innerHTML = `
+      <div style="font-size:12px;color:rgb(138, 138, 144);font-weight:400">Model</div>
+      <div role="menuitem" aria-haspopup="menu" class="flex items-center" style="font-size:13px;line-height:18px;padding:5px 10px;border-radius:6px;color:rgb(212, 212, 216);font-weight:400">
+        <span style="font-size:13px;font-weight:400;color:rgb(212, 212, 216)">Gemini 4 Carbon</span>
+        <span class="text-muted-foreground" style="font-size:13px;font-weight:400;color:rgb(212, 212, 216);opacity:0.5">Medium</span>
+        <span class="badge-new">New <svg class="native-info" width="13" height="13" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path></svg></span>
+        <svg class="native-chevron" width="14" height="14" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></svg>
+      </div>
+      <div role="menuitem" class="flex items-center" style="font-size:13px;font-weight:600;color:rgb(255, 255, 255)">
+        <span style="font-size:13px;font-weight:600;color:rgb(255, 255, 255)">Orchestrator</span>
+        <span class="ml-auto shrink-0"><svg class="native-orchestrator-check" width="14" height="14" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></svg></span>
+      </div>
+      <div role="menuitem" class="flex items-center" data-model="models/codex-astra" style="font-size:13px;padding:5px 10px">
+        <span>Codex 6.2 Astra</span>
+        <span class="ml-auto shrink-0"><svg class="native-check" width="14" height="14" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></svg></span>
+      </div>
+      <div role="menuitem" class="flex items-center" data-model="models/deepseek-flash" style="font-size:13px;padding:5px 10px">
+        <span>DeepSeek V4.1 Flash</span>
+      </div>
+      <div role="menuitem" aria-haspopup="menu">View Usage</div>
+    `;
+    f.document.body.append(menu);
+
+    // Must mount reasoning controls immediately from warm cache without waiting for 150ms debounce
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/codex-astra"] .agy-reasoning-value')?.textContent).toBe('Low');
+      expect(menu.querySelector('[data-model="models/deepseek-flash"] .agy-reasoning-value')?.textContent).toBe('Low');
+    }, { timeout: 100 });
+
+    const selectedRow = menu.querySelector<HTMLElement>('[data-model="models/codex-astra"]')!;
+    const unselectedRow = menu.querySelector<HTMLElement>('[data-model="models/deepseek-flash"]')!;
+
+    // Selected row marks native checkmark accessory and hides duplicate chevron trigger
+    expect(selectedRow.querySelector('[data-agy-effort-accessory]')).toBeTruthy();
+    expect(selectedRow.dataset.agyEffortSelected).toBe('true');
+
+    // Unselected row clones native sibling chevron SVG geometry (24x24 viewBox) and exact muted effort opacity
+    const clonedChevron = unselectedRow.querySelector('.agy-reasoning-trigger svg');
+    expect(clonedChevron?.getAttribute('viewBox')).toBe('0 0 24 24');
+    expect(clonedChevron?.classList.contains('native-chevron')).toBe(true);
+    const effortValueEl = unselectedRow.querySelector<HTMLElement>('.agy-reasoning-value')!;
+    expect(effortValueEl.style.opacity).toBe('0.5');
+    expect(effortValueEl.style.fontSize).toBe('13px');
+
+    // Clicking native checkmark accessory on selected row toggles the Thinking effort submenu
+    const accessory = selectedRow.querySelector<HTMLElement>('[data-agy-effort-accessory]')!;
+    accessory.click();
+    expect(menu.querySelector('.agy-reasoning-panel')).toBeTruthy();
+    accessory.click();
+    expect(menu.querySelector('.agy-reasoning-panel')).toBeNull();
+
+    // Hovering selected row still opens the native-styled Thinking effort submenu
+    selectedRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    expect(panel).toBeTruthy();
+    expect(panel.querySelector('.agy-reasoning-header')?.textContent).toContain('Thinking effort');
+    expect(panel.querySelector('.agy-reasoning-info svg')?.classList.contains('native-info')).toBe(true);
+    expect(panel.style.borderRadius).toBe('12px');
+    // Submenu must sample 13px from native menuitem row rather than 16px from menu container
+    expect(panel.style.fontSize).toBe('13px');
+    const panelHeader = panel.querySelector<HTMLElement>('.agy-reasoning-header')!;
+    expect(panelHeader.style.fontSize).toBe('12px');
+    const unselectedOpt = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'false',
+    )!;
+    expect(unselectedOpt.style.paddingTop).toBe('5px');
+    expect(unselectedOpt.style.color).toBe('rgb(212, 212, 216)');
+    const selectedOpt = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'true',
+    )!;
+    expect(selectedOpt.style.color).toBe('rgb(255, 255, 255)');
+
+    // When no custom row is selected (only native Orchestrator has the checkmark), opening submenu clones native-orchestrator-check
+    const customCheckWrap = selectedRow.querySelector(':scope > .ml-auto.shrink-0')!;
+    customCheckWrap.remove();
+    menu.setAttribute('data-state', 'closed');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeNull());
+    menu.setAttribute('data-state', 'open');
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/deepseek-flash"] .agy-reasoning-value')?.textContent).toBe('Low');
+    }, { timeout: 100 });
+    menu.querySelector<HTMLElement>('[data-model="models/deepseek-flash"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    const panelWithNativeCheck = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    expect(panelWithNativeCheck.querySelector('.agy-reasoning-check[data-selected="true"] svg')?.classList.contains('native-orchestrator-check')).toBe(true);
+    // Restore custom checkmark wrap for remaining assertions
+    menu.setAttribute('data-state', 'closed');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeNull());
+    selectedRow.append(customCheckWrap);
+    menu.setAttribute('data-state', 'open');
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/codex-astra"] [data-agy-effort-accessory]')).toBeTruthy();
+    }, { timeout: 100 });
+    menu.querySelector<HTMLElement>('[data-model="models/codex-astra"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    const activePanelAfterRestore = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+
+    const optionLabels = [...activePanelAfterRestore.querySelectorAll('.agy-reasoning-option-label')].map((el) => el.textContent);
+    expect(optionLabels).toContain('Extra High');
+    expect(optionLabels).not.toContain('XHigh');
+
+    // Saving a new effort keeps cache warm and avoids extra IPC refetch on immediate reopen
+    const getCallsBeforeSave = f.invoke.mock.calls.filter(([ch]) => ch === 'storage:get-custom-models').length;
+    const highOption = [...activePanelAfterRestore.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.dataset.effort === 'high',
+    )!;
+    highOption.click();
+    await vi.waitFor(() => {
+      expect(f.invoke).toHaveBeenCalledWith(
+        'storage:set-model-reasoning-effort',
+        expect.objectContaining({ name: 'models/codex-astra' }),
+        'high',
+      );
+      expect(selectedRow.querySelector('.agy-reasoning-value')?.textContent).toBe('High');
+    });
+
+    // Close and immediately reopen picker: renders cached 'High' synchronously without calling get-custom-models again
+    menu.setAttribute('data-state', 'closed');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeNull());
+    menu.setAttribute('data-state', 'open');
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/codex-astra"] .agy-reasoning-value')?.textContent).toBe('High');
+    }, { timeout: 100 });
+    const getCallsAfterReopen = f.invoke.mock.calls.filter(([ch]) => ch === 'storage:get-custom-models').length;
+    expect(getCallsAfterReopen).toBe(getCallsBeforeSave);
+
+    // Cached sessionStorage payload must never include secrets
+    const rawCache = f.dom.window.sessionStorage.getItem('agy_custom_models_picker_cache_v1') || '';
+    expect(rawCache).toContain('Codex 6.2 Astra');
+    expect(rawCache).not.toContain('apiKey');
+    expect(rawCache).not.toContain('customHeaders');
+  });
+
+  it('matches reverse-engineered Antigravity CSS tokens, native Settings primitives, and real Material Symbols SVG geometry', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-native',
+      displayName: 'Codex Native',
+      externalModelName: 'codex-native',
+      reasoningEffort: 'low',
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+    };
+    const deepseekModel = {
+      ...model,
+      name: 'models/deepseek-native',
+      displayName: 'DeepSeek Native',
+      externalModelName: 'deepseek-native',
+      reasoningEffort: 'low',
+    };
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [codexModel, deepseekModel]);
+    await settle();
+
+    // 1. Settings UI & styles must use exact extracted Antigravity tokens & primitive classes
+    const styleText = f.document.getElementById('agy-manager-style')?.textContent || '';
+    for (const token of [
+      'var(--text-base',
+      'var(--text-sm',
+      'var(--text-compact',
+      'var(--font-weight-normal',
+      'var(--font-weight-medium',
+      'var(--border',
+      'var(--secondary',
+      'var(--secondary-foreground',
+      'var(--muted-foreground',
+      'var(--primary',
+      'var(--primary-foreground',
+    ]) {
+      expect(styleText).toContain(token);
+    }
+
+    const addBtn = f.document.getElementById('agy-add-model')!;
+    expect(addBtn.classList.contains('agy-button')).toBe(true);
+    expect(addBtn.classList.contains('agy-button-sm')).toBe(true);
+    expect(addBtn.classList.contains('agy-primary')).toBe(true);
+
+    const updateCard = f.document.querySelector('#agy-custom-models-section .agy-update-card')!;
+    expect(updateCard).toBeTruthy();
+    expect(updateCard.classList.contains('agy-card')).toBe(true);
+    expect(updateCard.textContent).toContain('antigravity-add-model');
+    expect(updateCard.textContent).toContain('vahapogut/antigravity-add-model');
+    expect(updateCard.querySelector('#agy-check-update')).toBeTruthy();
+
+    const updateBanner = f.document.getElementById('agy-update-status')!;
+    expect(updateBanner.classList.contains('agy-update-banner')).toBe(true);
+    expect(updateCard.contains(updateBanner)).toBe(true);
+
+    const groupCard = f.document.querySelector('#agy-custom-models-content .agy-group-card')!;
+    expect(groupCard.classList.contains('agy-card')).toBe(true);
+
+    const rowTitle = f.document.querySelector('#agy-custom-models-content .agy-row-title')!;
+    expect(rowTitle.querySelector('.agy-row-dot')).toBeNull();
+    expect(rowTitle.querySelector('strong')).toBeNull();
+    expect(rowTitle.querySelector('.agy-row-name')?.textContent).toBe('Codex Native');
+
+    const rowButtons = Array.from(f.document.querySelectorAll('#agy-custom-models-content .agy-row button'));
+    expect(rowButtons.length).toBeGreaterThan(0);
+    for (const btn of rowButtons) {
+      expect(btn.classList.contains('agy-button')).toBe(true);
+      expect(btn.classList.contains('agy-button-xs')).toBe(true);
+    }
+
+    await f.click('Add model');
+    expect(f.document.getElementById('agy-modal-card')?.classList.contains('agy-dialog')).toBe(true);
+    await f.click('Close');
+
+    // 2. Real Antigravity FQ / xQ / info icon shape (no <circle> in InfoIcon, opacity:0.7 effort inheriting row color)
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.style.fontSize = '14px';
+    menu.innerHTML = `
+      <div style="font-size:12px">Model</div>
+      <div role="menuitem" aria-haspopup="menu" class="flex items-center text-compact" style="font-size:13px;line-height:18.57px;padding:4px 8px;border-radius:7px;color:rgb(188, 189, 198)">
+        <span class="flex items-center min-w-0 flex-1">
+          <span data-testid="model-selector-effort-group" style="font-size:12px;color:rgb(188, 189, 198)">Gemini 4 Hydrogen</span>
+          <span style="font-size:12px;opacity:0.7;color:rgb(188, 189, 198)">Medium</span>
+          <span class="badge-new">New <svg class="real-info-icon" width="12" height="12" viewBox="0 -960 960 960" fill="currentColor"><path d="M450-290h60V-520H450v230Z"></path></svg></span>
+        </span>
+        <span class="flex shrink-0 pl-1 opacity-50"><svg class="real-chevron" width="14" height="14" viewBox="0 -960 960 960" fill="currentColor"><path d="M517.85-480Z"></path></svg></span>
+      </div>
+      <div role="menuitem" class="flex items-center" data-model="models/codex-native" style="font-size:13px;padding:4px 8px;color:rgb(255, 255, 255)">
+        <span>Codex Native</span>
+        <span class="ml-auto shrink-0"><svg data-testid="menu-item-check" width="14" height="14" viewBox="0 -960 960 960" fill="currentColor"><path d="M382-339.38Z"></path></svg></span>
+      </div>
+      <div role="menuitem" class="flex items-center" data-model="models/deepseek-native" style="font-size:13px;padding:4px 8px;color:rgb(188, 189, 198)">
+        <span>DeepSeek Native</span>
+      </div>
+      <div role="menuitem" aria-haspopup="menu">View Usage</div>
+    `;
+    f.document.body.append(menu);
+
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/deepseek-native"] .agy-reasoning-value')?.textContent).toBe('Low');
+    }, { timeout: 100 });
+
+    const deepseekValue = menu.querySelector<HTMLElement>('[data-model="models/deepseek-native"] .agy-reasoning-value')!;
+    expect(deepseekValue.style.opacity).toBe('0.7');
+    expect(deepseekValue.style.color).toBe('');
+
+    const selectedRow = menu.querySelector<HTMLElement>('[data-model="models/codex-native"]')!;
+    selectedRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    expect(panel).toBeTruthy();
+    expect(panel.classList.contains('agy-overlay')).toBe(true);
+    expect(panel.classList.contains('surface-glass')).toBe(true);
+    expect(selectedRow.dataset.agyEffortOpen).toBe('true');
+    expect(panel.querySelector('.agy-reasoning-info svg')?.classList.contains('real-info-icon')).toBe(true);
+    for (const opt of panel.querySelectorAll<HTMLElement>('.agy-reasoning-option')) {
+      expect(opt.classList.contains('agy-overlay-item')).toBe(true);
+    }
+
+    menu.dispatchEvent(new f.dom.window.MouseEvent('mouseover', { bubbles: true }));
+    selectedRow.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    panel.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(selectedRow.dataset.agyEffortOpen).toBeUndefined();
+
+    // 3. Minimal menu with no sibling SVGs falls back to Antigravity 960x960 Material Symbols geometry
+    menu.remove();
+    const minMenu = f.document.createElement('div');
+    minMenu.setAttribute('role', 'menu');
+    minMenu.setAttribute('data-state', 'open');
+    minMenu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" class="flex items-center" data-model="models/deepseek-native"><span>DeepSeek Native</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(minMenu);
+    await vi.waitFor(() => {
+      expect(minMenu.querySelector('.agy-reasoning-trigger svg')).toBeTruthy();
+    }, { timeout: 100 });
+    const fallbackChevron = minMenu.querySelector('.agy-reasoning-trigger svg')!;
+    expect(fallbackChevron.getAttribute('viewBox')).toBe('0 -960 960 960');
+    expect(fallbackChevron.getAttribute('fill')).toBe('currentColor');
+
+    minMenu.querySelector<HTMLElement>('[data-model="models/deepseek-native"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    const fallbackPanel = minMenu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const fallbackInfo = fallbackPanel.querySelector('.agy-reasoning-info svg')!;
+    const fallbackCheck = fallbackPanel.querySelector('.agy-reasoning-check[data-selected="true"] svg')!;
+    expect(fallbackInfo.getAttribute('viewBox')).toBe('0 -960 960 960');
+    expect(fallbackInfo.getAttribute('fill')).toBe('currentColor');
+    expect(fallbackCheck.getAttribute('viewBox')).toBe('0 -960 960 960');
+    expect(fallbackCheck.getAttribute('fill')).toBe('currentColor');
+  });
+
+  it('checks upstream updates from vahapogut/antigravity-add-model main and opens compare link on update available', async () => {
+    const f = await fixture();
+    const checkBtn = f.document.getElementById('agy-check-update') as HTMLButtonElement | null;
+    expect(checkBtn).toBeTruthy();
+    expect(checkBtn?.textContent).toBe('Check update');
+
+    // Up-to-date path
+    checkBtn!.click();
+    await vi.waitFor(() => {
+      expect(f.invoke).toHaveBeenCalledWith('storage:check-upstream-update');
+      expect(f.document.getElementById('agy-update-status')?.textContent).toContain('Up to date');
+      expect(f.document.getElementById('agy-update-status')?.textContent).toContain('0c5a962');
+    });
+
+    // Update-available path
+    f.handlers['storage:check-upstream-update'] = () => ({
+      success: true,
+      repo: 'vahapogut/antigravity-add-model',
+      branch: 'main',
+      currentVersion: '2.0.1',
+      currentCommit: '0c5a962',
+      latestCommit: 'abc1234',
+      latestCommitFull: 'abc1234567890abcdef1234567890abcdef12345',
+      latestMessage: 'feat: polish native model picker',
+      latestDate: '2026-12-03T01:00:00Z',
+      commitUrl: 'https://github.com/vahapogut/antigravity-add-model/commit/abc1234567890abcdef1234567890abcdef12345',
+      compareUrl: 'https://github.com/vahapogut/antigravity-add-model/compare/0c5a962...main',
+      upToDate: false,
+    });
+    checkBtn!.click();
+    await vi.waitFor(() => {
+      expect(f.document.getElementById('agy-update-status')?.textContent).toContain('Update available');
+      expect(f.document.getElementById('agy-update-status')?.textContent).toContain('abc1234');
+    });
+    const viewBtn = [...f.document.querySelectorAll<HTMLButtonElement>('#agy-update-status button')].find(
+      (btn) => btn.textContent === 'View changes',
+    );
+    expect(viewBtn).toBeTruthy();
+    viewBtn!.click();
+    await vi.waitFor(() => {
+      expect(f.invoke).toHaveBeenCalledWith(
+        'storage:open-upstream-url',
+        'https://github.com/vahapogut/antigravity-add-model/compare/0c5a962...main',
+      );
+    });
+
+    // Error state path
+    f.handlers['storage:check-upstream-update'] = () => ({
+      success: false,
+      error: 'GitHub API rate limit reached. Try again later.',
+    });
+    checkBtn!.click();
+    await vi.waitFor(() => {
+      const banner = f.document.getElementById('agy-update-status');
+      expect(banner?.dataset.state).toBe('error');
+      expect(banner?.textContent).toContain('rate limit');
+    });
+  });
+
+  it('displays saved effort on composer model-selector-trigger, updates on change, and clears on native models', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-astra',
+      displayName: 'Codex 6.2 Astra',
+      externalModelName: 'codex-6.2-astra',
+      reasoningEffort: 'low',
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+    };
+    const deepseekModel = {
+      ...model,
+      name: 'models/deepseek-flash',
+      displayName: 'DeepSeek V4.1 Flash',
+      externalModelName: 'deepseek-v4.1-flash',
+      reasoningEffort: 'medium',
+    };
+    const f = await fixture(
+      `<button type="button" data-testid="model-selector-trigger" data-model-label="Codex 6.2 Astra">
+         <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">Codex 6.2 Astra</span>
+       </button>
+       <section id="settings"><h2>Models &amp; Usage</h2></section>`,
+      [codexModel, deepseekModel],
+    );
+    await settle();
+
+    const trigger = f.document.querySelector<HTMLElement>('[data-testid="model-selector-trigger"]')!;
+    const labelSpan = trigger.querySelector<HTMLElement>('span')!;
+    await vi.waitFor(() => {
+      const effortEl = labelSpan.querySelector<HTMLElement>('.agy-trigger-effort');
+      expect(effortEl).toBeTruthy();
+      expect(effortEl?.textContent).toBe(' Low');
+      expect(effortEl?.classList.contains('opacity-70')).toBe(true);
+    });
+
+    // Open picker menu, change Codex 6.2 Astra effort to High -> trigger updates immediately
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" class="flex items-center" data-model="models/codex-astra"><span>Codex 6.2 Astra</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    menu.querySelector<HTMLElement>('[data-model="models/codex-astra"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    const highBtn = [...menu.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.dataset.effort === 'high',
+    )!;
+    highBtn.click();
+    await vi.waitFor(() => {
+      expect(labelSpan.querySelector('.agy-trigger-effort')?.textContent).toBe(' High');
+    });
+
+    // Switch trigger to a native model with its own effort -> removes custom .agy-trigger-effort immediately
+    trigger.setAttribute('data-model-label', 'Gemini 4 Neon Extra High');
+    labelSpan.innerHTML = 'Gemini 4 Neon<span class="opacity-70"> Extra High</span>';
+    await vi.waitFor(() => {
+      expect(labelSpan.querySelector('.agy-trigger-effort')).toBeNull();
+    });
+
+    // Switch trigger to another custom reasoning model -> renders its saved effort immediately
+    trigger.setAttribute('data-model-label', 'DeepSeek V4.1 Flash');
+    labelSpan.textContent = 'DeepSeek V4.1 Flash';
+    await vi.waitFor(() => {
+      expect(labelSpan.querySelector('.agy-trigger-effort')?.textContent).toBe(' Medium');
+    });
+  });
+
+  it('keeps Thinking effort unselected options muted even when the first native effort row is selected, and avoids inline color overrides under native CSS vars', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-terra',
+      displayName: 'Codex 6.1 Terra',
+      externalModelName: 'codex-6.1-terra',
+      reasoningEffort: 'low',
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+    };
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [codexModel]);
+    await settle();
+
+    // Case A (no native CSS vars): FIRST native effort row (Gemini 4 Neon) IS SELECTED (white #fff)
+    // and SECOND native effort row (Gemini 4 Carbon) is unselected (muted grey #bcbdc6)
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.style.fontSize = '14px';
+    menu.innerHTML = `
+      <div style="font-size:12px">Model</div>
+      <div role="menuitem" aria-haspopup="menu" class="flex items-center text-foreground" style="font-size:13px;padding:4px 8px;color:rgb(255, 255, 255)">
+        <span class="flex items-center"><span data-testid="model-selector-effort-group" style="font-size:12px">Gemini 4 Neon</span><span style="font-size:12px;opacity:0.7">Extra High</span></span>
+        <span class="ml-auto flex shrink-0 pl-1"><svg width="14" height="14" viewBox="0 -960 960 960"><path d="M382-339.38Z"></path></svg></span>
+        <span class="flex shrink-0 pl-1 opacity-50"><svg width="14" height="14" viewBox="0 -960 960 960"><path d="M517.85-480Z"></path></svg></span>
+      </div>
+      <div role="menuitem" aria-haspopup="menu" class="flex items-center text-secondary-foreground" style="font-size:13px;padding:4px 8px;color:rgb(188, 189, 198)">
+        <span class="flex items-center"><span data-testid="model-selector-effort-group" style="font-size:12px">Gemini 4 Carbon</span><span style="font-size:12px;opacity:0.7">Medium</span></span>
+        <span class="flex shrink-0 pl-1 opacity-50"><svg width="14" height="14" viewBox="0 -960 960 960"><path d="M517.85-480Z"></path></svg></span>
+      </div>
+      <div role="menuitem" class="flex items-center text-secondary-foreground" data-model="models/codex-terra" style="font-size:13px;padding:4px 8px;color:rgb(188, 189, 198)">
+        <span>Codex 6.1 Terra</span>
+      </div>
+      <div role="menuitem" aria-haspopup="menu">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+
+    const terraRow = menu.querySelector<HTMLElement>('[data-model="models/codex-terra"]')!;
+    terraRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const unselectedOpt = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'false',
+    )!;
+    const selectedOpt = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'true',
+    )!;
+    // Unselected options MUST NOT inherit rgb(255, 255, 255) from selected Gemini 4 Neon!
+    expect(unselectedOpt.style.color).toBe('rgb(188, 189, 198)');
+    expect(selectedOpt.style.color).toBe('rgb(255, 255, 255)');
+
+    // Case B: When native Antigravity CSS vars exist on :root, do NOT stamp inline color/fontWeight onto options
+    f.document.documentElement.style.setProperty('--secondary-foreground', '#BCBDC6');
+    f.document.documentElement.style.setProperty('--foreground', '#FFFFFF');
+    menu.setAttribute('data-state', 'closed');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeNull());
+    menu.setAttribute('data-state', 'open');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+
+    // Also test dynamic selected accessory binding when native check span is added after mount
+    const dynamicCheck = f.document.createElement('span');
+    dynamicCheck.className = 'ml-auto shrink-0';
+    dynamicCheck.innerHTML = '<svg data-testid="menu-item-check" width="14" height="14" viewBox="0 -960 960 960"><path d="M382-339.38Z"></path></svg>';
+    terraRow.append(dynamicCheck);
+    await vi.waitFor(() => expect(dynamicCheck.hasAttribute('data-agy-effort-accessory')).toBe(true));
+    dynamicCheck.click();
+    const nativeVarsPanel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    expect(nativeVarsPanel).toBeTruthy();
+    const nativeUnsel = [...nativeVarsPanel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'false',
+    )!;
+    const nativeSel = [...nativeVarsPanel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.getAttribute('aria-checked') === 'true',
+    )!;
+    expect(nativeUnsel.style.color).toBe('');
+    expect(nativeUnsel.style.fontWeight).toBe('');
+    expect(nativeSel.style.color).toBe('');
+    expect(nativeSel.style.fontWeight).toBe('');
+    // Cloned SVGs must strip native `data-testid`/`id` and never freeze inline color on info icon or effort value under native theme.
+    const clonedCheck = nativeSel.querySelector<SVGSVGElement>('.agy-reasoning-check svg')!;
+    expect(clonedCheck).toBeTruthy();
+    expect(clonedCheck.hasAttribute('data-testid')).toBe(false);
+    expect(clonedCheck.hasAttribute('id')).toBe(false);
+    const clonedInfo = nativeVarsPanel.querySelector<SVGSVGElement>('.agy-reasoning-info svg')!;
+    expect(clonedInfo).toBeTruthy();
+    expect(clonedInfo.style.color).toBe('');
+    const effortValue = terraRow.querySelector<HTMLElement>('.agy-reasoning-value')!;
+    expect(effortValue.style.color).toBe('');
+    expect(effortValue.style.fontWeight).toBe('');
+
+    // Overlay inputs/items and Settings inputs must carry native Antigravity `no-focus-ring`
+    // so `body[data-agy-theme] :is(...):focus-visible:not(.no-focus-ring)` never stamps an outer blue ring.
+    expect(menu.querySelector('.agy-model-search-input')?.classList.contains('no-focus-ring')).toBe(true);
+    expect(terraRow.querySelector('.agy-reasoning-trigger')?.classList.contains('no-focus-ring')).toBe(true);
+    expect(nativeUnsel.classList.contains('no-focus-ring')).toBe(true);
+    expect(f.document.getElementById('agy-model-search')?.classList.contains('no-focus-ring')).toBe(true);
+    const styleText = f.document.getElementById('agy-manager-style')?.textContent || '';
+    expect(styleText).toContain('.agy-model-search-input:focus-visible');
+    expect(styleText).toContain('#agy-custom-models-section :focus-visible:not(.no-focus-ring)');
+  });
+
+  it('shows inline error and re-enables options when saving reasoning effort fails, and applies no-focus-ring to diagnostics export textarea', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-err',
+      displayName: 'Codex Err',
+      externalModelName: 'codex-err',
+      reasoningEffort: 'low',
+    };
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [codexModel]);
+    f.handlers['storage:set-model-reasoning-effort'] = () => ({ success: false, error: 'Disk locked' });
+    f.handlers['storage:get-diagnostics'] = () => ({
+      success: true,
+      active: 0,
+      summary: {},
+      recentModels: [],
+      requests: [],
+    });
+    await settle();
+
+    // Diagnostics textarea carries `no-focus-ring`
+    const diagBtn = [...f.document.querySelectorAll<HTMLButtonElement>('#agy-custom-models-section button')].find(
+      (btn) => btn.textContent === 'Diagnostics',
+    )!;
+    diagBtn.click();
+    await vi.waitFor(() => expect(f.document.getElementById('agy-diagnostics-export')).toBeTruthy());
+    expect(f.document.getElementById('agy-diagnostics-export')?.classList.contains('no-focus-ring')).toBe(true);
+    f.document.getElementById('agy-modal-overlay')?.remove();
+
+    // Failing reasoning effort save displays error text and re-enables controls
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" data-model="models/codex-err"><span>Codex Err</span></div>
+      <div role="menuitem" aria-haspopup="menu">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    const row = menu.querySelector<HTMLElement>('[data-model="models/codex-err"]')!;
+    row.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const highBtn = [...menu.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.dataset.effort === 'high',
+    )!;
+    highBtn.click();
+    await vi.waitFor(() => {
+      expect(menu.querySelector('.agy-reasoning-error')?.textContent).toContain('Could not save thinking effort');
+    });
+    expect(highBtn.disabled).toBe(false);
+    expect(menu.querySelector('.agy-reasoning-panel')?.hasAttribute('aria-busy')).toBe(false);
   });
 });
