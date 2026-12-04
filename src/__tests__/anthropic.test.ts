@@ -109,21 +109,27 @@ describe('mapGeminiToAnthropic', () => {
     expect(parametersJsonSchema).toEqual(original);
   });
 
-  it('should convert systemInstruction to system parameter', () => {
+  it('should convert systemInstruction to cached structured system array and join multi-part with double newline', () => {
     const body = {
-      systemInstruction: { parts: [{ text: 'You are helpful.' }] },
+      systemInstruction: { parts: [{ text: 'You are helpful.' }, { text: 'Follow rules.' }] },
       contents: [],
     };
     const result = mapGeminiToAnthropic(body, 'claude-3-5-sonnet-latest');
-    expect(result.system).toBe('You are helpful.');
+    expect(result.system).toEqual([
+      { type: 'text', text: 'You are helpful.\n\nFollow rules.', cache_control: { type: 'ephemeral' } },
+    ]);
+    expect(mapGeminiToAnthropic({ systemInstruction: { parts: [{ text: '' }] }, contents: [] }, 'claude-3-5-sonnet-latest').system).toBeUndefined();
   });
 
-  it('should convert user messages', () => {
+  it('should convert user messages with prompt caching breakpoint on final user block', () => {
     const body = {
       contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
     };
     const result = mapGeminiToAnthropic(body, 'claude-3-5-sonnet-latest');
-    expect(result.messages[0]).toEqual({ role: 'user', content: 'Hello' });
+    expect(result.messages[0]).toEqual({
+      role: 'user',
+      content: [{ type: 'text', text: 'Hello', cache_control: { type: 'ephemeral' } }],
+    });
   });
 
   it('should convert model role to assistant', () => {
@@ -152,10 +158,13 @@ describe('mapGeminiToAnthropic', () => {
     expect(blocks.some((b) => b.type === 'text')).toBe(true);
   });
 
-  it('should convert functionResponse to tool_result content blocks', () => {
+  it('should convert paired functionResponse to tool_result content blocks and reconcile orphans safely', () => {
     const body = {
       contents: [
+        { role: 'user', parts: [{ text: 'Search' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'search', args: { q: 'x' }, id: 'call_1' } }] },
         {
+          role: 'user',
           parts: [
             {
               functionResponse: { name: 'search', response: 'data', id: 'call_1' },
@@ -165,10 +174,23 @@ describe('mapGeminiToAnthropic', () => {
       ],
     };
     const result = mapGeminiToAnthropic(body, 'claude-3-5-sonnet-latest');
-    expect(result.messages[0].role).toBe('user');
-    expect(Array.isArray(result.messages[0].content)).toBe(true);
-    const blocks = result.messages[0].content as Array<Record<string, unknown>>;
+    expect(result.messages[2].role).toBe('user');
+    expect(Array.isArray(result.messages[2].content)).toBe(true);
+    const blocks = result.messages[2].content as Array<Record<string, unknown>>;
     expect(blocks.some((b) => b.type === 'tool_result')).toBe(true);
+
+    // Orphaned functionResponse without matching functionCall converts safely to text instead of illegal tool_result
+    const orphanRes = mapGeminiToAnthropic(
+      {
+        contents: [
+          { role: 'user', parts: [{ functionResponse: { name: 'search', response: 0, id: 'missing_call' } }] },
+        ],
+      },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(orphanRes.messages[0].role).toBe('user');
+    expect(JSON.stringify(orphanRes.messages[0])).not.toContain('"tool_result"');
+    expect(JSON.stringify(orphanRes.messages[0])).toContain('0');
   });
 
   it.each([false, true])('keeps tool failure text after matching tool results (split items: %s)', (splitItems) => {
@@ -209,7 +231,7 @@ describe('mapGeminiToAnthropic', () => {
         { type: 'tool_result', tool_use_id: 'write-2', content: '{}' },
         { type: 'tool_result', tool_use_id: 'write-1', content: '{"error":"Permission denied"}' },
         { type: 'text', text: failure },
-        { type: 'text', text: 'Correct the arguments before retrying.' },
+        { type: 'text', text: 'Correct the arguments before retrying.', cache_control: { type: 'ephemeral' } },
       ],
     });
     expect(result.messages[0].content).toMatchObject([{ id: 'write-1' }, { id: 'write-2' }]);
@@ -231,14 +253,72 @@ describe('mapGeminiToAnthropic', () => {
     expect(result.max_tokens).toBe(16000);
   });
 
-  it('should not set temperature for thinking models', () => {
+  it('forwards temperature, top_p, top_k, stop_sequences, tool_choice on opus-4 when thinking is off', () => {
     const body = {
-      contents: [],
-      generationConfig: { temperature: 0.7 },
-    };
-    const result = mapGeminiToAnthropic(body, 'claude-3-5-sonnet-latest');
-    // Claude 3.5 Sonnet is NOT a thinking model, so temperature should be set
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      tools: [{ functionDeclarations: [{ name: 'search', parameters: { type: 'OBJECT', properties: {} } }] }],
+      toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['search'] } },
+      generationConfig: { temperature: 0.7, topP: 0.9, topK: 40, stopSequences: ['END'] },
+    } as Parameters<typeof mapGeminiToAnthropic>[0];
+    const result = mapGeminiToAnthropic(body, 'claude-opus-4-1') as unknown as Record<string, unknown>;
     expect(result.temperature).toBe(0.7);
+    expect(result.top_p).toBe(0.9);
+    expect(result.top_k).toBe(40);
+    expect(result.stop_sequences).toEqual(['END']);
+    expect(result.tool_choice).toEqual({ type: 'tool', name: 'search' });
+    expect((result.tools as Array<Record<string, unknown>>)[0].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('handles multi-turn extended thinking, signatures, redacted_thinking, unsigned foreign thoughts, PDFs, alternation, and falsy tool responses', () => {
+    const body = {
+      contents: [
+        { role: 'user', parts: [{ text: 'First' }, { text: '' }] },
+        { role: 'developer', parts: [{ text: 'Dev rule' }] },
+        { role: 'user', parts: [{ text: 'Second' }, { inlineData: { mimeType: 'application/pdf', data: 'JVBERi0x' } }, { inlineData: { mimeType: 'application/octet-stream', data: 'A'.repeat(200) } }] },
+        {
+          role: 'model',
+          parts: [
+            { text: 'Signed thought', thought: true, thoughtSignature: 'sig_1' },
+            { thought: true, redactedThinking: 'redacted_blob' } as Record<string, unknown>,
+            { text: 'Unsigned foreign thought', thought: true },
+            { functionCall: { name: 'tool_a', args: 'bad-json{' as unknown as Record<string, unknown>, id: 'bad.id:1' } },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            { text: 'Unsigned user thought', thought: true },
+            { functionResponse: { name: 'tool_a', response: false, id: 'bad.id:1' } },
+          ],
+        },
+      ],
+    } as Parameters<typeof mapGeminiToAnthropic>[0];
+
+    const result = mapGeminiToAnthropic(body, 'claude-opus-4');
+    expect(result.system).toEqual([{ type: 'text', text: 'Dev rule', cache_control: { type: 'ephemeral' } }]);
+    expect(result.messages).toHaveLength(3);
+    expect(result.messages[0].role).toBe('user');
+    expect(result.messages[1].role).toBe('assistant');
+    expect(result.messages[2].role).toBe('user');
+
+    const user0 = result.messages[0].content as Array<Record<string, unknown>>;
+    expect(user0.some((b) => b.type === 'text' && b.text === '')).toBe(false);
+    expect(user0.some((b) => b.type === 'document' && (b.source as Record<string, unknown>).media_type === 'application/pdf')).toBe(true);
+    const serializedUser0 = JSON.stringify(user0);
+    expect(serializedUser0).not.toContain('A'.repeat(100));
+
+    const assistantBlocks = result.messages[1].content as Array<Record<string, unknown>>;
+    expect(assistantBlocks[0]).toEqual({ type: 'thinking', thinking: 'Signed thought', signature: 'sig_1' });
+    expect(assistantBlocks[1]).toEqual({ type: 'redacted_thinking', data: 'redacted_blob' });
+    expect(JSON.stringify(assistantBlocks)).not.toContain('Unsigned foreign thought');
+    const toolUse = assistantBlocks[2];
+    expect(toolUse.type).toBe('tool_use');
+    expect(toolUse.id).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(toolUse.input).toEqual({});
+
+    const user2 = result.messages[2].content as Array<Record<string, unknown>>;
+    expect(JSON.stringify(user2)).not.toContain('Unsigned user thought');
+    expect(user2[0]).toMatchObject({ type: 'tool_result', tool_use_id: toolUse.id, content: 'false' });
   });
 
   it('should convert Gemini tools to Anthropic format', () => {
@@ -363,14 +443,51 @@ describe('mapAnthropicToGemini', () => {
     expect(result.candidates[0].finishReason).toBe('MAX_TOKENS');
   });
 
-  it('should handle unknown stop reason', () => {
+  it('should map refusal stop_reason to SAFETY and unknown stop_reason to OTHER', () => {
+    const refusal = mapAnthropicToGemini(
+      {
+        content: [{ type: 'text' as const, text: 'blocked' }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+        stop_reason: 'refusal',
+      },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(refusal.candidates[0].finishReason).toBe('SAFETY');
+
+    const unknown = mapAnthropicToGemini(
+      {
+        content: [{ type: 'text' as const, text: 'ok' }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+        stop_reason: 'unknown_future_reason',
+      },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(unknown.candidates[0].finishReason).toBe('OTHER');
+  });
+
+  it('preserves signatures, redacted_thinking, and cached usageMetadata in non-stream response', () => {
     const res = {
-      content: [{ type: 'text' as const, text: 'ok' }],
-      usage: { input_tokens: 1, output_tokens: 1 },
-      stop_reason: 'refusal',
-    };
-    const result = mapAnthropicToGemini(res, 'claude-3-5-sonnet-latest');
-    expect(result.candidates[0].finishReason).toBe('OTHER');
+      content: [
+        { type: 'thinking', thinking: 'step', signature: 'sig_xyz' },
+        { type: 'redacted_thinking', data: 'opaque_data' },
+        { type: 'text', text: 'done' },
+      ],
+      usage: { input_tokens: 10, cache_read_input_tokens: 50, cache_creation_input_tokens: 20, output_tokens: 5 },
+      stop_reason: 'stop_sequence',
+    } as unknown as Parameters<typeof mapAnthropicToGemini>[0];
+    const result = mapAnthropicToGemini(res, 'claude-opus-4');
+    expect(result.candidates[0].finishReason).toBe('STOP');
+    expect(result.candidates[0].content.parts).toEqual([
+      { text: 'step', thought: true, thoughtSignature: 'sig_xyz' },
+      { thought: true, redactedThinking: 'opaque_data' },
+      { text: 'done' },
+    ]);
+    expect(result.usageMetadata).toEqual({
+      promptTokenCount: 80,
+      candidatesTokenCount: 5,
+      totalTokenCount: 85,
+      cachedContentTokenCount: 50,
+    });
   });
 
   it('should handle empty content', () => {
@@ -562,5 +679,253 @@ describe('mapAnthropicChunkToGemini', () => {
     const r2 = mapAnthropicChunkToGemini(chunk2, 'claude-3-5-sonnet-latest');
     expect(r1).not.toBeNull();
     expect(r2).not.toBeNull();
+  });
+
+  it('streams thinking signature_delta, redacted_thinking, suppresses empty deltas, avoids duplicate STOP, guards initial tool input, and merges message_start+message_delta usage', () => {
+    const sk = 'anth-parity-stream';
+    expect(
+      mapAnthropicChunkToGemini(
+        {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-4-6',
+            usage: { input_tokens: 15, cache_read_input_tokens: 40, cache_creation_input_tokens: 5, output_tokens: 1 },
+          } as never,
+        },
+        'claude-opus-4-6',
+        sk,
+      ),
+    ).toBeNull();
+
+    // Empty deltas must be suppressed
+    expect(
+      mapAnthropicChunkToGemini(
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '' } },
+        'claude-opus-4-6',
+        sk,
+      ),
+    ).toBeNull();
+    expect(
+      mapAnthropicChunkToGemini(
+        { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '' } },
+        'claude-opus-4-6',
+        sk,
+      ),
+    ).toBeNull();
+
+    // signature_delta and redacted_thinking
+    const sigChunk = mapAnthropicChunkToGemini(
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_stream_1' } as never },
+      'claude-opus-4-6',
+      sk,
+    );
+    expect(sigChunk?.content.parts[0]).toEqual({ text: '', thought: true, thoughtSignature: 'sig_stream_1' });
+
+    const redactedChunk = mapAnthropicChunkToGemini(
+      {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'redacted_thinking', data: 'redacted_stream' } as never,
+      },
+      'claude-opus-4-6',
+      sk,
+    );
+    expect(redactedChunk?.content.parts[0]).toEqual({ thought: true, redactedThinking: 'redacted_stream' });
+
+    // content_block_start.input replaced cleanly when input_json_delta arrives (not concatenated)
+    expect(
+      mapAnthropicChunkToGemini(
+        {
+          type: 'content_block_start',
+          index: 2,
+          content_block: { type: 'tool_use', id: 'tu_1', name: 'lookup', input: { a: 1 } },
+        },
+        'claude-opus-4-6',
+        sk,
+      ),
+    ).toBeNull();
+    expect(
+      mapAnthropicChunkToGemini(
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: { type: 'input_json_delta', partial_json: '{"a":2}' },
+        },
+        'claude-opus-4-6',
+        sk,
+      ),
+    ).toBeNull();
+
+    const deltaStop = mapAnthropicChunkToGemini(
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { output_tokens: 12 },
+      } as never,
+      'claude-opus-4-6',
+      sk,
+    ) as Record<string, unknown>;
+    expect(deltaStop.finishReason).toBe('STOP');
+    expect((deltaStop.content as { parts: unknown[] }).parts).toEqual([
+      { functionCall: { name: 'lookup', args: { a: 2 }, id: 'tu_1' } },
+    ]);
+    expect(deltaStop.usageMetadata).toEqual({
+      promptTokenCount: 60,
+      candidatesTokenCount: 12,
+      totalTokenCount: 72,
+      cachedContentTokenCount: 40,
+    });
+    expect(deltaStop.modelVersion).toBe('claude-opus-4-6');
+
+    // message_stop immediately after message_delta must NOT emit a duplicate STOP
+    expect(mapAnthropicChunkToGemini({ type: 'message_stop' }, 'claude-opus-4-6', sk)).toBeNull();
+  });
+
+  it('decodes UTF-8 base64 text/code attachments while preserving native PDFs and binary fallbacks (R2)', () => {
+    const tsCode = 'export const greet = (n: string): string => `Hi ${n}`;\n';
+    const pyCode = 'def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n';
+    const jsonData = '{"ok":true,"count":3}';
+    const txtNote = 'Tiếng Việt UTF-8 note';
+    const pngHeaderB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]).toString('base64');
+
+    const result = mapGeminiToAnthropic(
+      {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: 'text/x-typescript; charset=utf-8', data: Buffer.from(tsCode).toString('base64') } },
+              { inlineData: { mimeType: 'text/x-python', data: Buffer.from(pyCode).toString('base64') } },
+              { inlineData: { mimeType: 'application/json', data: Buffer.from(jsonData).toString('base64') } },
+              { inlineData: { mimeType: 'text/plain', data: Buffer.from(txtNote).toString('base64') } },
+              { inlineData: { mimeType: 'application/pdf', data: 'JVBERi0xLjQK' } },
+              { inlineData: { mimeType: 'application/octet-stream', data: Buffer.from('binary').toString('base64') } },
+              { inlineData: { mimeType: 'text/plain', data: 'not!valid!base64===' } },
+              { inlineData: { mimeType: 'text/plain', data: pngHeaderB64 } },
+            ],
+          },
+        ],
+      },
+      'claude-sonnet-4-5',
+    );
+
+    const blocks = result.messages[0].content as Array<Record<string, unknown>>;
+    expect(blocks[0]).toEqual({ type: 'text', text: `[Attached file (text/x-typescript)]\n${tsCode}` });
+    expect(blocks[1]).toEqual({ type: 'text', text: `[Attached file (text/x-python)]\n${pyCode}` });
+    expect(blocks[2]).toEqual({ type: 'text', text: `[Attached file (application/json)]\n${jsonData}` });
+    expect(blocks[3]).toEqual({ type: 'text', text: `[Attached file (text/plain)]\n${txtNote}` });
+    expect(blocks[4]).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjQK' },
+    });
+    expect(blocks[5]).toMatchObject({ type: 'text', text: expect.stringContaining('[Inline data: application/octet-stream') });
+    expect(blocks[6]).toMatchObject({ type: 'text', text: expect.stringContaining('[Inline data: text/plain') });
+    expect(blocks[7]).toMatchObject({ type: 'text', text: expect.stringContaining('[Inline data: text/plain') });
+  });
+
+  it('resolves undeclared shell alias to run_command against live schemas without translatedToolCalls pollution and converts Protobuf type 3', () => {
+    const schemas = new Map<string, unknown>([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: {
+            CommandLine: { type: 'string' },
+            WaitMsBeforeAsync: { type: 'integer' },
+            toolSummary: { type: 'string' },
+          },
+          required: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+        },
+      ],
+    ]);
+
+    const nonStream = mapAnthropicToGemini(
+      {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tu_shell_1',
+            name: 'shell',
+            input: { command: 'ls', description: 'List files', timeout: 8000 },
+          },
+        ],
+        stop_reason: 'tool_use',
+      },
+      'claude-sonnet-4-5',
+      schemas,
+    );
+    expect(nonStream.candidates[0].content.parts).toEqual([
+      {
+        functionCall: {
+          name: 'run_command',
+          id: 'tu_shell_1',
+          args: {
+            CommandLine: 'ls',
+            toolSummary: 'List files',
+            WaitMsBeforeAsync: 8000,
+          },
+        },
+      },
+    ]);
+    expect(shared.translatedToolCalls.has('tu_shell_1')).toBe(false);
+
+    const sk = 'anth-shell-stream';
+    expect(
+      mapAnthropicChunkToGemini(
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_shell_2', name: 'shell', input: {} } },
+        'claude-sonnet-4-5',
+        sk,
+        schemas,
+      ),
+    ).toBeNull();
+    expect(
+      mapAnthropicChunkToGemini(
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"pwd"}' } },
+        'claude-sonnet-4-5',
+        sk,
+        schemas,
+      ),
+    ).toBeNull();
+    const done = mapAnthropicChunkToGemini(
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+      'claude-sonnet-4-5',
+      sk,
+      schemas,
+    );
+    expect(done?.content.parts).toEqual([
+      {
+        functionCall: {
+          name: 'run_command',
+          id: 'tu_shell_2',
+          args: {
+            CommandLine: 'pwd',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Run shell command',
+          },
+        },
+      },
+    ]);
+
+    const protoReq = mapGeminiToAnthropic(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'read' }] }],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'read_file',
+                parameters: { type: 6, properties: { Path: { type: 1 }, StartLine: { type: 3 } } } as never,
+              },
+            ],
+          },
+        ],
+      },
+      'claude-sonnet-4-5',
+    );
+    expect(protoReq.tools?.[0].input_schema).toEqual({
+      type: 'object',
+      properties: { Path: { type: 'string' }, StartLine: { type: 'integer' } },
+    });
   });
 });

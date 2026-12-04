@@ -52,11 +52,17 @@ describe.each(['openai', 'anthropic'] as const)('%s tool-result image translatio
       ? { type: 'image_url', image_url: { url: imageUrl } }
       : { type: 'image', source: { type: 'url', url: imageUrl } };
 
-  /** Collect the image blocks from a translated request, in order. */
+  /** Collect the image blocks from a translated request, in order (ignoring optional prompt-cache metadata). */
   const imagesOf = (messages: { content: unknown }[]) =>
     messages
       .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
-      .filter((block: { type?: string }) => block.type === 'image_url' || block.type === 'image');
+      .filter((block: { type?: string }) => block.type === 'image_url' || block.type === 'image')
+      .map((block: Record<string, unknown>) => {
+        if (!('cache_control' in block)) return block;
+        const copy = { ...block };
+        delete copy.cache_control;
+        return copy;
+      });
 
   it('forwards an inline image nested in a function response as a native image', () => {
     const contents = toolResultTurn([{ inlineData: { mimeType: 'image/png', data: PNG } }]);

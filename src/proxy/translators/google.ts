@@ -28,11 +28,16 @@ interface GeminiCandidate {
   finishReason?: string;
   index?: number;
   safetyRatings?: unknown[];
+  groundingMetadata?: unknown;
+  citationMetadata?: unknown;
+  urlContextMetadata?: unknown;
+  [key: string]: unknown;
 }
 
 interface GeminiStreamChunk {
   candidates?: GeminiCandidate[];
   usageMetadata?: unknown;
+  promptFeedback?: unknown;
   modelVersion?: string;
 }
 
@@ -59,13 +64,20 @@ interface GeminiRequestBody {
  */
 export function mapGeminiToGoogle(geminiBody: GeminiRequestBody, _modelName: string): GeminiRequestBody {
   // Native Gemini identifies the model and streaming method in the URL.
-  const body = { ...geminiBody } as GeminiRequestBody & { stream?: boolean; model_id?: string; sessionId?: string; conversationId?: string };
+  const body = { ...geminiBody } as GeminiRequestBody & {
+    stream?: boolean;
+    model_id?: string;
+    sessionId?: string;
+    conversationId?: string;
+    labels?: unknown;
+  };
   delete body.model;
   delete body.modelId;
   delete body.model_id;
   delete body.stream;
   delete body.sessionId;
   delete body.conversationId;
+  delete body.labels;
   return body;
 }
 
@@ -91,25 +103,44 @@ export function mapGoogleToGemini(googleRes: unknown, _modelName: string): unkno
  *
  * Each chunk contains complete candidate objects (not deltas).
  */
-export function mapGoogleChunkToGemini(chunk: unknown, _modelName: string): GeminiCandidate | null {
+export function mapGoogleChunkToGemini(chunk: unknown, _modelName: string): Record<string, unknown> | null {
   if (!chunk || typeof chunk !== 'object') return null;
 
   const data = chunk as GeminiStreamChunk;
+  const outerMetadata: Record<string, unknown> = {
+    ...(data.usageMetadata !== undefined ? { usageMetadata: data.usageMetadata } : {}),
+    ...(data.promptFeedback !== undefined ? { promptFeedback: data.promptFeedback } : {}),
+    ...(data.modelVersion !== undefined ? { modelVersion: data.modelVersion } : {}),
+  };
 
   // Extract first candidate
-  if (!data.candidates || data.candidates.length === 0) return null;
+  if (!data.candidates || data.candidates.length === 0) {
+    if (Object.keys(outerMetadata).length === 0) return null;
+    return {
+      content: { parts: [], role: 'model' },
+      index: 0,
+      ...outerMetadata,
+    };
+  }
 
   const candidate = data.candidates[0];
+  const candidateMetadata: Record<string, unknown> = {
+    ...(candidate.safetyRatings !== undefined ? { safetyRatings: candidate.safetyRatings } : {}),
+    ...(candidate.groundingMetadata !== undefined ? { groundingMetadata: candidate.groundingMetadata } : {}),
+    ...(candidate.citationMetadata !== undefined ? { citationMetadata: candidate.citationMetadata } : {}),
+    ...(candidate.urlContextMetadata !== undefined ? { urlContextMetadata: candidate.urlContextMetadata } : {}),
+  };
 
-  // Check if there's actual content to emit
+  // Check if there's actual content or metadata to emit
   const parts = candidate.content?.parts;
   if (!parts || parts.length === 0) {
-    // Might be a final chunk with just finishReason
-    if (candidate.finishReason) {
+    if (candidate.finishReason || Object.keys(candidateMetadata).length > 0 || Object.keys(outerMetadata).length > 0) {
       return {
         content: { parts: [], role: 'model' },
-        finishReason: candidate.finishReason,
+        ...(candidate.finishReason ? { finishReason: candidate.finishReason } : {}),
         index: candidate.index ?? 0,
+        ...candidateMetadata,
+        ...outerMetadata,
       };
     }
     return null;
@@ -119,7 +150,8 @@ export function mapGoogleChunkToGemini(chunk: unknown, _modelName: string): Gemi
     content: candidate.content,
     finishReason: candidate.finishReason || 'OTHER',
     index: candidate.index ?? 0,
-    safetyRatings: candidate.safetyRatings,
+    ...candidateMetadata,
+    ...outerMetadata,
   };
 }
 
@@ -139,7 +171,13 @@ export function getGoogleApiUrl(baseUrl: string, modelName: string, isStream: bo
   let pathname = url.pathname.replace(/\/+$/, '').replace(/:(?:streamGenerateContent|generateContent)$/, '');
   const modelsIndex = pathname.lastIndexOf('/models/');
   const existingModel = modelsIndex >= 0 ? pathname.slice(modelsIndex + 8) : '';
-  const chosenModel = (modelName || '').replace(/^models\//, '') || decodeURIComponent(existingModel);
+  let decodedExisting = existingModel;
+  try {
+    decodedExisting = decodeURIComponent(existingModel);
+  } catch {
+    decodedExisting = existingModel;
+  }
+  const chosenModel = (modelName || '').replace(/^models\//, '') || decodedExisting;
   if (!chosenModel) throw new Error('Google endpoint requires a model name');
   if (modelsIndex >= 0) pathname = pathname.slice(0, modelsIndex);
   else if (pathname.endsWith('/models')) pathname = pathname.slice(0, -7);

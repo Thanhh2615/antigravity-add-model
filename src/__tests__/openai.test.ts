@@ -136,12 +136,113 @@ describe('mapGeminiToOpenAI', () => {
     expect(result.messages[0]).toEqual({ role: 'user', content: 'Hello' });
   });
 
-  it('should convert model role to assistant', () => {
+  it('should convert model role to assistant without injecting empty reasoning_content', () => {
     const body = {
       contents: [{ role: 'model', parts: [{ text: 'Hi there!' }] }],
     };
     const result = mapGeminiToOpenAI(body, 'gpt-4o');
-    expect(result.messages[0]).toEqual({ role: 'assistant', content: 'Hi there!', reasoning_content: '' });
+    expect(result.messages[0]).toEqual({ role: 'assistant', content: 'Hi there!' });
+    expect('reasoning_content' in result.messages[0]).toBe(false);
+  });
+
+  it('joins multi-part systemInstruction with double newline and forwards generation/tool/response_format options', () => {
+    const body = {
+      systemInstruction: { parts: [{ text: 'Part A' }, { text: '' }, { text: 'Part B' }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      tools: [{ functionDeclarations: [{ name: 'ping', parameters: { type: 'OBJECT', properties: {} } }] }],
+      toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['ping'] } },
+      generationConfig: {
+        temperature: 0.4,
+        topP: 0.85,
+        seed: 42,
+        presencePenalty: 0.2,
+        frequencyPenalty: 0.3,
+        stopSequences: ['HALT'],
+        responseMimeType: 'application/json',
+        responseJsonSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] },
+      },
+    } as Parameters<typeof mapGeminiToOpenAI>[0];
+    const result = mapGeminiToOpenAI(body, 'gpt-4o') as unknown as Record<string, unknown>;
+    expect((result.messages as Array<Record<string, unknown>>)[0]).toEqual({
+      role: 'system',
+      content: 'Part A\n\nPart B',
+    });
+    expect(result.top_p).toBe(0.85);
+    expect(result.seed).toBe(42);
+    expect(result.presence_penalty).toBe(0.2);
+    expect(result.frequency_penalty).toBe(0.3);
+    expect(result.stop).toEqual(['HALT']);
+    expect(result.tool_choice).toEqual({ type: 'function', function: { name: 'ping' } });
+    expect(result.response_format).toEqual({
+      type: 'json_schema',
+      json_schema: {
+        name: 'response',
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      },
+    });
+
+    const jsonOnly = mapGeminiToOpenAI(
+      { contents: [], generationConfig: { responseMimeType: 'application/json' } } as never,
+      'gpt-4o',
+    ) as unknown as Record<string, unknown>;
+    expect(jsonOnly.response_format).toEqual({ type: 'json_object' });
+  });
+
+  it.each([
+    'gpt-5',
+    'gpt-5-mini',
+    'gpt-5-nano',
+    'gpt-5.1',
+    'gpt-5.2-codex',
+    'gpt-5.5-pro',
+    'gpt-6',
+    'gpt-6.1-terra',
+    'gpt-6.2-astra',
+    'gpt-6.2-sol',
+    'openai/gpt-6.2-astra',
+    'codex-mini',
+    'o1',
+    'o3-mini',
+    'o4-mini',
+  ])(
+    'uses max_completion_tokens and omits forced temperature for %s',
+    (modelId) => {
+      const result = mapGeminiToOpenAI(
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1200, temperature: 0.2, topP: 0.9 } } as never,
+        modelId,
+      ) as unknown as Record<string, unknown>;
+      expect(result.max_completion_tokens).toBe(1200);
+      expect(result.max_tokens).toBeUndefined();
+      expect(result.temperature).toBeUndefined();
+      expect(result.top_p).toBeUndefined();
+    },
+  );
+
+  it('matches bare gpt-4.1 and openai/gpt-4.1 for max_completion_tokens', () => {
+    for (const id of ['gpt-4.1', 'openai/gpt-4.1', 'gpt-4.1-mini']) {
+      const result = mapGeminiToOpenAI({ contents: [], generationConfig: { maxOutputTokens: 500 } }, id);
+      expect(result.max_completion_tokens).toBe(500);
+      expect(result.max_tokens).toBeUndefined();
+    }
+  });
+
+  it('emits empty reasoning_content on deepseek-reasoner tool-call turns only, and normalizes long tool IDs deterministically', () => {
+    const longId = 'call_' + 'z'.repeat(70);
+    const body = {
+      contents: [
+        { role: 'user', parts: [{ text: 'run' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'ping', id: longId, args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'ping', id: longId, response: 0 } }] },
+      ],
+    };
+    const deepseek = mapGeminiToOpenAI(body, 'deepseek-reasoner');
+    expect(deepseek.messages[1].reasoning_content).toBe('');
+    expect(deepseek.messages[1].tool_calls![0].id.length).toBeLessThanOrEqual(40);
+    expect(deepseek.messages[2].tool_call_id).toBe(deepseek.messages[1].tool_calls![0].id);
+    expect(deepseek.messages[2].content).toBe('0');
+
+    const regular = mapGeminiToOpenAI(body, 'gpt-4o');
+    expect('reasoning_content' in regular.messages[1]).toBe(false);
   });
 
   it('should handle functionCall parts as tool_calls', () => {
@@ -286,10 +387,12 @@ describe('mapGeminiToOpenAI', () => {
     expect(body).toEqual(original);
   });
 
-  it('should handle functionResponse parts as tool messages', () => {
+  it('should handle paired functionResponse parts as tool messages and reconcile orphans safely', () => {
     const body = {
       contents: [
+        { role: 'model', parts: [{ functionCall: { name: 'search', args: {} } }] },
         {
+          role: 'user',
           parts: [
             {
               functionResponse: { name: 'search', response: 'result data' },
@@ -299,8 +402,29 @@ describe('mapGeminiToOpenAI', () => {
       ],
     };
     const result = mapGeminiToOpenAI(body, 'gpt-4o');
-    expect(result.messages[0].role).toBe('tool');
-    expect(result.messages[0].content).toBe('result data');
+    expect(result.messages[1].role).toBe('tool');
+    expect(result.messages[1].content).toBe('result data');
+
+    // Orphaned functionResponse becomes user text rather than illegal role: 'tool'
+    const orphanRes = mapGeminiToOpenAI(
+      { contents: [{ role: 'user', parts: [{ functionResponse: { name: 'search', response: false } }] }] },
+      'gpt-4o',
+    );
+    expect(orphanRes.messages[0].role).toBe('user');
+    expect(orphanRes.messages[0].content).toContain('false');
+
+    // Unanswered functionCall gets synthetic tool response before next user message
+    const unanswered = mapGeminiToOpenAI(
+      {
+        contents: [
+          { role: 'model', parts: [{ functionCall: { name: 'search', id: 'c_orphan', args: {} } }] },
+          { role: 'user', parts: [{ text: 'never mind' }] },
+        ],
+      },
+      'gpt-4o',
+    );
+    expect(unanswered.messages[1]).toMatchObject({ role: 'tool', tool_call_id: 'c_orphan' });
+    expect(unanswered.messages[2]).toEqual({ role: 'user', content: 'never mind' });
   });
 
   it('should include temperature and max_tokens from generationConfig', () => {
@@ -596,13 +720,53 @@ describe('mapOpenAIToGemini', () => {
     expect(result.usageMetadata!.totalTokenCount).toBe(0);
   });
 
-  it('should handle finish_reason other than stop', () => {
-    const res = {
-      choices: [{ message: { content: 'truncated...' }, finish_reason: 'length' }],
-      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    };
-    const result = mapOpenAIToGemini(res, 'gpt-4o');
-    expect(result.candidates[0].finishReason).toBe('OTHER');
+  it('maps length -> MAX_TOKENS, content_filter -> SAFETY, extracts <think>, ignores code-block DSML, and forwards cached/thought usage', () => {
+    const lengthRes = mapOpenAIToGemini(
+      {
+        choices: [{ message: { content: 'truncated...' }, finish_reason: 'length' }],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          total_tokens: 120,
+          prompt_tokens_details: { cached_tokens: 40 },
+          completion_tokens_details: { reasoning_tokens: 8 },
+        } as never,
+      },
+      'gpt-4o',
+    );
+    expect(lengthRes.candidates[0].finishReason).toBe('MAX_TOKENS');
+    expect(lengthRes.usageMetadata).toEqual({
+      promptTokenCount: 100,
+      candidatesTokenCount: 12,
+      totalTokenCount: 120,
+      cachedContentTokenCount: 40,
+      thoughtsTokenCount: 8,
+    });
+
+    const filteredRes = mapOpenAIToGemini(
+      { choices: [{ message: { content: 'blocked' }, finish_reason: 'content_filter' }] },
+      'gpt-4o',
+    );
+    expect(filteredRes.candidates[0].finishReason).toBe('SAFETY');
+
+    const inlineThink = mapOpenAIToGemini(
+      {
+        choices: [
+          {
+            message: {
+              content:
+                '<think>Internal reasoning step</think>\n```xml\n<DSML|invoke name="fake"></DSML|invoke>\n```\nFinal answer',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      },
+      'qwen3',
+    );
+    expect(inlineThink.candidates[0].content.parts).toEqual([
+      { text: 'Internal reasoning step', thought: true },
+      { text: '```xml\n<DSML|invoke name="fake"></DSML|invoke>\n```\nFinal answer' },
+    ]);
   });
 });
 
@@ -865,5 +1029,655 @@ describe('mapOpenAIChunkToGemini', () => {
       mapOpenAIChunkToGemini({ choices: [{ delta: { content: ' <DS' }, finish_reason: 'stop' }] }, 'test', key)?.content
         .parts,
     ).toEqual([{ text: ' <DS' }]);
+  });
+
+  it('keeps 0-arg tool calls, handles missing tc.index, maps length/content_filter, and emits usageMetadata from choices:[] chunk', () => {
+    const sk = 'oa-parity-stream';
+    // Missing tc.index on parallel tool calls with 0-arg empty arguments
+    expect(
+      mapOpenAIChunkToGemini(
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  { id: 'c_zero', function: { name: 'list_accounts', arguments: '' } },
+                  { id: 'c_two', function: { name: 'ping', arguments: '{"ok":' } },
+                ],
+              },
+            },
+          ],
+        },
+        'gpt-4o',
+        sk,
+      ),
+    ).toBeNull();
+    expect(
+      mapOpenAIChunkToGemini(
+        { choices: [{ delta: { tool_calls: [{ function: { arguments: 'true}' } }] } }] },
+        'gpt-4o',
+        sk,
+      ),
+    ).toBeNull();
+
+    const finishRes = mapOpenAIChunkToGemini(
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      'gpt-4o',
+      sk,
+    );
+    expect(finishRes?.finishReason).toBe('STOP');
+    expect(finishRes?.content.parts).toEqual([
+      { functionCall: { name: 'list_accounts', args: {}, id: 'c_zero' } },
+      { functionCall: { name: 'ping', args: { ok: true }, id: 'c_two' } },
+    ]);
+
+    // Trailing usage-only chunk with choices: []
+    const usageOnly = mapOpenAIChunkToGemini(
+      {
+        choices: [],
+        model: 'gpt-4o',
+        usage: {
+          prompt_tokens: 50,
+          completion_tokens: 10,
+          total_tokens: 60,
+          prompt_cache_hit_tokens: 25,
+          completion_tokens_details: { reasoning_tokens: 4 },
+        } as never,
+      },
+      'gpt-4o',
+      sk,
+    ) as unknown as Record<string, unknown>;
+    expect(usageOnly).not.toBeNull();
+    expect(usageOnly.usageMetadata).toEqual({
+      promptTokenCount: 50,
+      candidatesTokenCount: 6,
+      totalTokenCount: 60,
+      cachedContentTokenCount: 25,
+      thoughtsTokenCount: 4,
+    });
+    expect(usageOnly.modelVersion).toBe('gpt-4o');
+
+    // length and content_filter in stream
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'cut' }, finish_reason: 'length' }] }, 'gpt-4o', 'sk-len')
+        ?.finishReason,
+    ).toBe('MAX_TOKENS');
+    expect(
+      mapOpenAIChunkToGemini(
+        { choices: [{ delta: { content: 'unsafe' }, finish_reason: 'content_filter' }] },
+        'gpt-4o',
+        'sk-cf',
+      )?.finishReason,
+    ).toBe('SAFETY');
+  });
+
+  it('does not freeze on non-invoke <DSML| or code-block DSML and streams inline <think>...</think>', () => {
+    const sk1 = 'dsml-no-freeze';
+    const r1 = mapOpenAIChunkToGemini(
+      { choices: [{ delta: { content: 'See <DSML|other> and ```xml\n<DSML|invoke name="x"></DSML|invoke>\n``` now.' } }] },
+      'deepseek',
+      sk1,
+    );
+    expect(r1?.content.parts).toEqual([
+      { text: 'See <DSML|other> and ```xml\n<DSML|invoke name="x"></DSML|invoke>\n``` now.' },
+    ]);
+
+    const sk2 = 'inline-think-stream';
+    expect(mapOpenAIChunkToGemini({ choices: [{ delta: { content: '<thi' } }] }, 'qwen3', sk2)).toBeNull();
+    expect(mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'nk>plan ' } }] }, 'qwen3', sk2)?.content.parts).toEqual([
+      { text: 'plan ', thought: true },
+    ]);
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'done</think>Hello' } }] }, 'qwen3', sk2)?.content.parts,
+    ).toEqual([{ text: 'done', thought: true }, { text: 'Hello' }]);
+  });
+
+  it('decodes UTF-8 base64 text/code attachments while falling back on binary/invalid inlineData (R2)', () => {
+    const tsCode = 'export type User = { id: string };\n';
+    const pyCode = 'def add(a, b):\n    return a + b\n';
+    const jsonText = '{"service":"proxy","v":2}';
+    const txtText = 'Xin chào thế giới';
+    const nulPayload = Buffer.from('abc\0def', 'utf8').toString('base64');
+
+    const mapped = mapGeminiToOpenAI(
+      {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: 'text/x-typescript; charset=utf-8', data: Buffer.from(tsCode).toString('base64') } },
+              { inlineData: { mimeType: 'text/x-python', data: Buffer.from(pyCode).toString('base64') } },
+              { inlineData: { mimeType: 'application/json', data: Buffer.from(jsonText).toString('base64') } },
+              { inlineData: { mimeType: 'text/plain', data: Buffer.from(txtText).toString('base64') } },
+              { inlineData: { mimeType: 'application/octet-stream', data: Buffer.from('bytes').toString('base64') } },
+              { inlineData: { mimeType: 'application/pdf', data: 'JVBERi0x' } },
+              { inlineData: { mimeType: 'text/plain', data: 'bad***base64' } },
+              { inlineData: { mimeType: 'text/plain', data: nulPayload } },
+            ],
+          },
+        ],
+      },
+      'gpt-4o',
+    );
+
+    const msgContent = mapped.messages[0].content as string;
+    expect(msgContent).toContain(`[Attached file (text/x-typescript)]\n${tsCode}`);
+    expect(msgContent).toContain(`[Attached file (text/x-python)]\n${pyCode}`);
+    expect(msgContent).toContain(`[Attached file (application/json)]\n${jsonText}`);
+    expect(msgContent).toContain(`[Attached file (text/plain)]\n${txtText}`);
+    expect(msgContent).toContain('[Inline data: application/octet-stream');
+    expect(msgContent).toContain('[Inline data: application/pdf');
+    expect(msgContent).toContain('[Inline data: text/plain');
+  });
+
+  it('normalizes Protobuf numeric schema types in mapGeminiToOpenAI tool declarations', () => {
+    const mapped = mapGeminiToOpenAI(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'run' }] }],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'run_command',
+                description: 'Run shell command',
+                parameters: {
+                  type: 6,
+                  properties: {
+                    CommandLine: { type: 1 },
+                    TimeoutSec: { type: 2 },
+                    WaitMsBeforeAsync: { type: 3 },
+                    IsDaemon: { type: 4 },
+                    Args: { type: 5, items: { type: 1 } },
+                    Extra: { type: 0 },
+                  },
+                  required: ['CommandLine', 'WaitMsBeforeAsync'],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+    );
+    const params = mapped.tools?.[0].function.parameters as Record<string, unknown>;
+    expect(params.type).toBe('object');
+    const props = params.properties as Record<string, Record<string, unknown>>;
+    expect(props.CommandLine.type).toBe('string');
+    expect(props.TimeoutSec.type).toBe('number');
+    expect(props.WaitMsBeforeAsync.type).toBe('integer');
+    expect(props.IsDaemon.type).toBe('boolean');
+    expect(props.Args).toEqual({ type: 'array', items: { type: 'string' } });
+    expect(props.Extra).not.toHaveProperty('type');
+  });
+
+  it('parses fullwidth <｜DSML｜function_calls> blocks in non-streaming and split streaming responses', () => {
+    const schema = new Map([
+      ['run_command', { type: 'object', properties: { CommandLine: { type: 'string' }, WaitMsBeforeAsync: { type: 'integer' } } }],
+    ]);
+    const fullwidthResponse = {
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content:
+              'Running check.\n<｜DSML｜function_calls>\n<｜DSML｜invoke name="run_command">\n<｜DSML｜parameter name="CommandLine" string="true">echo ok</｜DSML｜parameter>\n<｜DSML｜parameter name="WaitMsBeforeAsync" string="false">5000</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>',
+          },
+          finish_reason: 'stop',
+        },
+      ],
+    };
+    const nonStream = mapOpenAIToGemini(fullwidthResponse, 'deepseek-v4', schema);
+    expect(nonStream.candidates[0].content.parts).toEqual([
+      { text: 'Running check.' },
+      { functionCall: { name: 'run_command', args: { CommandLine: 'echo ok', WaitMsBeforeAsync: 5000 } } },
+    ]);
+
+    const sk = 'fullwidth-dsml-stream';
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'Starting. ' } }] }, 'deepseek-v4', sk, schema)?.content.parts,
+    ).toEqual([{ text: 'Starting. ' }]);
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: '<｜DS' } }] }, 'deepseek-v4', sk, schema),
+    ).toBeNull();
+    expect(
+      mapOpenAIChunkToGemini(
+        {
+          choices: [
+            {
+              delta: {
+                content:
+                  'ML｜invoke name="run_command"><｜DSML｜parameter name="WaitMsBeforeAsync" string="true">8000</｜DSML｜parameter></｜DSML｜invoke>',
+              },
+            },
+          ],
+        },
+        'deepseek-v4',
+        sk,
+        schema,
+      ),
+    ).toBeNull();
+    const terminal = mapOpenAIChunkToGemini(
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      'deepseek-v4',
+      sk,
+      schema,
+    );
+    expect(terminal?.content.parts).toEqual([
+      { functionCall: { name: 'run_command', args: { WaitMsBeforeAsync: 8000 } } },
+    ]);
+    expect(terminal?.finishReason).toBe('STOP');
+  });
+
+  it('converts Protobuf numeric schema types (including read_file type 3) on gpt-6.2-sol for Codex compatibility', () => {
+    const mapped = mapGeminiToOpenAI(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'Read SKILL.md' }] }],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'read_file',
+                description: 'Read a file',
+                parameters: {
+                  type: 6,
+                  properties: {
+                    Path: { type: 1 },
+                    StartLine: { anyOf: [{ type: 3 }, { type: 'NULL' }] },
+                    EndLine: { type: 3 },
+                    ByteOffset: { type: 3 },
+                  },
+                  required: ['Path'],
+                } as never,
+              },
+            ],
+          },
+        ],
+      },
+      'gpt-6.2-sol',
+    );
+    const params = mapped.tools?.[0].function.parameters as Record<string, unknown>;
+    const props = params.properties as Record<string, Record<string, unknown>>;
+    expect(params.type).toBe('object');
+    expect(props.Path).toEqual({ type: 'string' });
+    expect(props.StartLine).toEqual({ anyOf: [{ type: 'integer' }, { type: 'null' }] });
+    expect(props.EndLine).toEqual({ type: 'integer' });
+    expect(props.ByteOffset).toEqual({ type: 'integer' });
+  });
+
+  it('resolves undeclared OpenCode shell alias to run_command without corrupting translatedToolCalls replay', () => {
+    const schemas = new Map<string, unknown>([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: {
+            CommandLine: { type: 'string' },
+            WaitMsBeforeAsync: { type: 'integer' },
+            toolSummary: { type: 'string' },
+          },
+          required: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+        },
+      ],
+    ]);
+
+    const nonStream = mapOpenAIToGemini(
+      {
+        choices: [
+          {
+            message: {
+              reasoning_content: 'Need to list files.',
+              tool_calls: [
+                {
+                  id: 'call_shell_1',
+                  type: 'function',
+                  function: {
+                    name: 'shell',
+                    arguments: JSON.stringify({
+                      command: 'Get-ChildItem',
+                      description: 'List repo',
+                      timeout: 120000,
+                    }),
+                  },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+      schemas,
+    );
+    expect(nonStream.candidates[0].content.parts).toEqual([
+      { text: 'Need to list files.', thought: true },
+      {
+        functionCall: {
+          name: 'run_command',
+          id: 'call_shell_1',
+          args: {
+            CommandLine: 'Get-ChildItem',
+            toolSummary: 'List repo',
+            WaitMsBeforeAsync: 10000,
+          },
+        },
+      },
+    ]);
+    expect(shared.translatedToolCalls.size).toBe(0);
+
+    const sk = 'shell-alias-stream';
+    expect(
+      mapOpenAIChunkToGemini(
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_shell_stream',
+                    function: { name: 'shell', arguments: '{"command":"npm test"' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        'deepseek-v4.1-flash-free',
+        sk,
+        schemas,
+      ),
+    ).toBeNull();
+    const terminal = mapOpenAIChunkToGemini(
+      {
+        choices: [
+          {
+            delta: { tool_calls: [{ index: 0, function: { arguments: ',"timeout":250}' } }] },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+      sk,
+      schemas,
+    );
+    expect(terminal?.content.parts).toEqual([
+      {
+        functionCall: {
+          name: 'run_command',
+          id: 'call_shell_stream',
+          args: {
+            CommandLine: 'npm test',
+            WaitMsBeforeAsync: 500,
+            toolSummary: 'Run shell command',
+          },
+        },
+      },
+    ]);
+    expect(shared.translatedToolCalls.has('call_shell_stream')).toBe(false);
+
+    const replayed = mapGeminiToOpenAI(
+      {
+        contents: [
+          {
+            role: 'model',
+            parts: terminal!.content.parts,
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'run_command',
+                  id: 'call_shell_stream',
+                  response: { output: 'ok' },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+    );
+    expect(replayed.messages[0].tool_calls?.[0].function.name).toBe('run_command');
+    expect(JSON.parse(replayed.messages[0].tool_calls![0].function.arguments)).toEqual({
+      CommandLine: 'npm test',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Run shell command',
+    });
+  });
+
+  it('parses ASCII <|DSML|function_calls> without leaking tags while leaving ordinary <|other> and fenced DSML untouched', () => {
+    const schemas = new Map<string, unknown>([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: {
+            CommandLine: { type: 'string' },
+            WaitMsBeforeAsync: { type: 'integer' },
+            toolSummary: { type: 'string' },
+          },
+          required: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+        },
+      ],
+    ]);
+
+    const nonStream = mapOpenAIToGemini(
+      {
+        choices: [
+          {
+            message: {
+              content:
+                'Checking now.\n<|DSML|function_calls>\n<|DSML|invoke name="shell">\n<|DSML|parameter name="command" string="true">echo hi</|DSML|parameter>\n</|DSML|invoke>\n</|DSML|function_calls>',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      },
+      'deepseek-v4',
+      schemas,
+    );
+    expect(nonStream.candidates[0].content.parts).toEqual([
+      { text: 'Checking now.' },
+      {
+        functionCall: {
+          name: 'run_command',
+          args: {
+            CommandLine: 'echo hi',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Run shell command',
+          },
+        },
+      },
+    ]);
+
+    const sk = 'ascii-dsml-stream';
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'Checking. ' } }] }, 'deepseek-v4', sk, schemas)?.content
+        .parts,
+    ).toEqual([{ text: 'Checking. ' }]);
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: '<|DS' } }] }, 'deepseek-v4', sk, schemas),
+    ).toBeNull();
+    expect(
+      mapOpenAIChunkToGemini(
+        {
+          choices: [
+            {
+              delta: {
+                content:
+                  'ML|function_calls><|DSML|invoke name="shell"><|DSML|parameter name="command" string="true">dir</|DSML|parameter></|DSML|invoke></|DSML|function_calls>',
+              },
+            },
+          ],
+        },
+        'deepseek-v4',
+        sk,
+        schemas,
+      ),
+    ).toBeNull();
+    const fin = mapOpenAIChunkToGemini({ choices: [{ delta: {}, finish_reason: 'stop' }] }, 'deepseek-v4', sk, schemas);
+    expect(fin?.content.parts).toEqual([
+      {
+        functionCall: {
+          name: 'run_command',
+          args: {
+            CommandLine: 'dir',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Run shell command',
+          },
+        },
+      },
+    ]);
+
+    // Ordinary <|other> and code-fenced <|DSML|invoke> must pass through cleanly.
+    const ordinary = mapOpenAIChunkToGemini(
+      {
+        choices: [
+          {
+            delta: {
+              content: 'See <|other> and ```xml\n<|DSML|invoke name="x"></|DSML|invoke>\n```',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      },
+      'deepseek-v4',
+      'ascii-dsml-ordinary',
+      schemas,
+    );
+    expect(ordinary?.content.parts).toEqual([
+      { text: 'See <|other> and ```xml\n<|DSML|invoke name="x"></|DSML|invoke>\n```' },
+    ]);
+  });
+
+  it('emits simultaneous reasoning_content + content in one chunk and extracts <think> after whitespace-only reasoning', () => {
+    const simultaneous = mapOpenAIChunkToGemini(
+      {
+        choices: [{ delta: { reasoning_content: 'plan ', content: 'Answer' } }],
+      },
+      'deepseek-v4.1-flash-free',
+      'simultaneous-reasoning-content',
+    );
+    expect(simultaneous?.content.parts).toEqual([{ text: 'plan ', thought: true }, { text: 'Answer' }]);
+
+    const sk = 'whitespace-reasoning-then-think';
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { reasoning_content: '   ' } }] }, 'deepseek-v4.1-flash-free', sk)
+        ?.content.parts,
+    ).toEqual([{ text: '   ', thought: true }]);
+    expect(
+      mapOpenAIChunkToGemini(
+        { choices: [{ delta: { content: '<think>deep</think>\nFinal' }, finish_reason: 'stop' }] },
+        'deepseek-v4.1-flash-free',
+        sk,
+      )?.content.parts,
+    ).toEqual([{ text: 'deep', thought: true }, { text: 'Final' }]);
+  });
+
+  it('maps OmniRoute top-level cached_tokens and reasoning_tokens in streaming and non-streaming OpenAI responses', () => {
+    const usage = {
+      prompt_tokens: 1000,
+      completion_tokens: 200,
+      total_tokens: 1200,
+      cached_tokens: 800,
+      reasoning_tokens: 120,
+    };
+    const nonStream = mapOpenAIToGemini(
+      {
+        choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+        usage: usage as never,
+      },
+      'deepseek-v4.1-flash-free',
+    );
+    expect(nonStream.usageMetadata).toEqual({
+      promptTokenCount: 1000,
+      candidatesTokenCount: 80,
+      totalTokenCount: 1200,
+      cachedContentTokenCount: 800,
+      thoughtsTokenCount: 120,
+    });
+
+    const streamUsage = mapOpenAIChunkToGemini(
+      {
+        choices: [],
+        usage: usage as never,
+      },
+      'deepseek-v4.1-flash-free',
+      'omniroute-top-level-usage',
+    );
+    expect(streamUsage?.usageMetadata).toEqual({
+      promptTokenCount: 1000,
+      candidatesTokenCount: 80,
+      totalTokenCount: 1200,
+      cachedContentTokenCount: 800,
+      thoughtsTokenCount: 120,
+    });
+  });
+
+  it('flushes truncated DSML on finish_reason=length, keeps later invokes past unclosed parameter fences, and drops empty usage chunks', () => {
+    const truncated = mapOpenAIChunkToGemini(
+      {
+        choices: [
+          {
+            delta: { content: 'Inspecting workspace...\n<|DSML|invoke name="run_command"><|DSML|parameter name="command">ls' },
+            finish_reason: 'length',
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+      'truncated-dsml-length',
+    );
+    expect(truncated?.finishReason).toBe('MAX_TOKENS');
+    expect(truncated?.content.parts).toEqual([
+      { text: 'Inspecting workspace...\n<|DSML|invoke name="run_command"><|DSML|parameter name="command">ls' },
+    ]);
+
+    const schemas = new Map<string, unknown>([
+      [
+        'write_file',
+        { type: 'object', properties: { Path: { type: 'string' }, Content: { type: 'string' } }, required: ['Path', 'Content'] },
+      ],
+      [
+        'read_file',
+        { type: 'object', properties: { Path: { type: 'string' } }, required: ['Path'] },
+      ],
+    ]);
+    const multiInvokeWithUnclosedFence = mapOpenAIToGemini(
+      {
+        choices: [
+          {
+            message: {
+              content:
+                '<|DSML|function_calls>' +
+                '<|DSML|invoke name="write_file"><|DSML|parameter name="filePath" string="true">/a.md</|DSML|parameter><|DSML|parameter name="content" string="true">Example:\n```ts\nconst a = 1;\n</|DSML|parameter></|DSML|invoke>' +
+                '<|DSML|invoke name="read_file"><|DSML|parameter name="filePath" string="true">/b.ts</|DSML|parameter></|DSML|invoke>' +
+                '</|DSML|function_calls>',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      },
+      'deepseek-v4.1-flash-free',
+      schemas,
+    );
+    expect(multiInvokeWithUnclosedFence.candidates[0].content.parts).toEqual([
+      {
+        functionCall: {
+          name: 'write_file',
+          args: { Path: '/a.md', Content: 'Example:\n```ts\nconst a = 1;' },
+        },
+      },
+      {
+        functionCall: {
+          name: 'read_file',
+          args: { Path: '/b.ts' },
+        },
+      },
+    ]);
+
+    expect(
+      mapOpenAIChunkToGemini({ choices: [], usage: {} as never }, 'deepseek-v4.1-flash-free', 'empty-usage-chunk'),
+    ).toBeNull();
   });
 });

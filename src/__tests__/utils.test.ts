@@ -5,10 +5,13 @@ import { describe, it, expect } from 'vitest';
 import {
   fixParamTypes,
   normalizeToolSchema,
+  sanitizeProviderToolSchema,
   normalizeToolArgs,
+  resolveUndeclaredToolAlias,
   translateToolCallToNative,
   formatTranslatedResponse,
   collectToolSchemas,
+  decodeInlineTextData,
 } from '../proxy/translators/utils';
 
 // ─── fixParamTypes ─────────────────────────────────────────────────────────
@@ -495,5 +498,404 @@ describe('formatTranslatedResponse', () => {
   it('should fallback to string for string inputs', () => {
     const result = formatTranslatedResponse(info, 'plain text');
     expect(result).toBe('plain text');
+  });
+});
+
+// ─── decodeInlineTextData ─────────────────────────────────────────────────
+
+describe('decodeInlineTextData', () => {
+  it('decodes text/* and structured code MIME types (UTF-8, line-wrapped base64, charset params)', () => {
+    const samples: Array<[string, string]> = [
+      ['text/plain; charset=utf-8', 'Hello Tiếng Việt!'],
+      ['text/javascript', 'export const x = 1;'],
+      ['text/x-typescript', 'type ID = string;'],
+      ['text/x-python', 'print("ok")'],
+      ['application/json', '{"k":"v"}'],
+      ['application/xml', '<root/>'],
+      ['application/javascript', 'var a = 1;'],
+      ['application/x-javascript', 'let b = 2;'],
+      ['application/typescript', 'const c: number = 3;'],
+      ['application/x-typescript', 'interface Foo {}'],
+      ['application/x-python-code', 'x = [i for i in range(3)]'],
+      ['application/x-ipynb+json', '{"cells":[]}'],
+      ['application/yaml', 'key: val'],
+      ['application/x-yaml', 'a: 1'],
+      ['application/toml', '[package]\nname="x"'],
+      ['application/sql', 'SELECT 1;'],
+      ['application/graphql', 'query { me { id } }'],
+    ];
+
+    for (const [mime, text] of samples) {
+      const b64 = Buffer.from(text, 'utf8').toString('base64');
+      const wrapped = b64.length > 6 ? `${b64.slice(0, 4)}\r\n ${b64.slice(4)}` : b64;
+      expect(decodeInlineTextData(mime, wrapped)).toBe(text);
+    }
+  });
+
+  it('caps decoded UTF-8 byte length cleanly without splitting characters', () => {
+    const text = 'ABCDEabcde';
+    const b64 = Buffer.from(text, 'utf8').toString('base64');
+    expect(decodeInlineTextData('text/plain', b64, 5)).toBe('ABCDE\n...[truncated at 5 bytes]');
+
+    // Multi-byte UTF-8: "Tiếng" -> 'T'(1) 'i'(1) 'ế'(3) 'n'(1) 'g'(1)
+    const utf8B64 = Buffer.from('Tiếng', 'utf8').toString('base64');
+    expect(decodeInlineTextData('text/plain', utf8B64, 4)).toBe('Ti\n...[truncated at 4 bytes]');
+  });
+
+  it('returns null for unsupported MIME types, empty/invalid base64, and binary/NUL payloads', () => {
+    const helloB64 = Buffer.from('hello', 'utf8').toString('base64');
+    expect(decodeInlineTextData('application/octet-stream', helloB64)).toBeNull();
+    expect(decodeInlineTextData('application/pdf', 'JVBERi0xLjQK')).toBeNull();
+    expect(decodeInlineTextData('image/png', helloB64)).toBeNull();
+    expect(decodeInlineTextData('text/', helloB64)).toBeNull();
+    expect(decodeInlineTextData(undefined, helloB64)).toBeNull();
+
+    expect(decodeInlineTextData('text/plain', undefined)).toBeNull();
+    expect(decodeInlineTextData('text/plain', '   ')).toBeNull();
+    expect(decodeInlineTextData('text/plain', 'not*valid!')).toBeNull();
+    expect(decodeInlineTextData('text/plain', 'abcde')).toBeNull();
+    expect(decodeInlineTextData('text/plain', 'ab=')).toBeNull();
+
+    // NUL byte and invalid UTF-8 sequences even when declared text/plain
+    const nulB64 = Buffer.from('hello\0world', 'utf8').toString('base64');
+    const binaryB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]).toString('base64');
+    expect(decodeInlineTextData('text/plain', nulB64)).toBeNull();
+    expect(decodeInlineTextData('text/plain', binaryB64)).toBeNull();
+  });
+});
+
+describe('Protobuf numeric Schema.Type & scalar arg coercion', () => {
+  it('maps Protobuf enum integers 0..6 across normalizeToolSchema and sanitizeProviderToolSchema', () => {
+    const raw = {
+      type: 6,
+      properties: {
+        cmd: { type: 1 },
+        sec: { type: 2 },
+        wait: { type: 3 },
+        daemon: { type: 4 },
+        tags: { type: 5, items: { type: 1 } },
+        unspec: { type: 0 },
+        pair: { type: [3, 'NULL'] },
+      },
+      required: ['cmd', 'wait'],
+    };
+    const expected = {
+      type: 'object',
+      properties: {
+        cmd: { type: 'string' },
+        sec: { type: 'number' },
+        wait: { type: 'integer' },
+        daemon: { type: 'boolean' },
+        tags: { type: 'array', items: { type: 'string' } },
+        unspec: {},
+        pair: { type: ['integer', 'null'] },
+      },
+      required: ['cmd', 'wait'],
+    };
+    expect(normalizeToolSchema(raw)).toEqual(expected);
+    expect(sanitizeProviderToolSchema(raw)).toEqual(expected);
+  });
+
+  it('coerces stringified integer, number, and boolean args against declared schemas while preserving strings', () => {
+    const schemas = new Map([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: {
+            CommandLine: { type: 'string' },
+            WaitMsBeforeAsync: { type: 'integer' },
+            TimeoutSec: { type: 'number' },
+            IsDaemon: { type: 'boolean' },
+            Flexible: { type: ['integer', 'string'] },
+          },
+        },
+      ],
+      [
+        'proto_tool',
+        {
+          type: 6,
+          properties: {
+            WaitMsBeforeAsync: { type: 3 },
+            IsDaemon: { type: 4 },
+          },
+        },
+      ],
+    ]);
+
+    expect(
+      normalizeToolArgs(
+        'run_command',
+        {
+          cmd: 'echo 1',
+          WaitMsBeforeAsync: '8000',
+          TimeoutSec: ' 1.5 ',
+          IsDaemon: 'FALSE',
+          Flexible: '42',
+        },
+        schemas,
+      ),
+    ).toEqual({
+      CommandLine: 'echo 1',
+      WaitMsBeforeAsync: 8000,
+      TimeoutSec: 1.5,
+      IsDaemon: false,
+      Flexible: '42',
+    });
+
+    expect(
+      normalizeToolArgs(
+        'proto_tool',
+        {
+          WaitMsBeforeAsync: '5000',
+          IsDaemon: 'true',
+          InvalidInt: 'not-a-number',
+        },
+        schemas,
+      ),
+    ).toEqual({
+      WaitMsBeforeAsync: 5000,
+      IsDaemon: true,
+      InvalidInt: 'not-a-number',
+    });
+
+    // Rejects invalid/non-integer/blank strings rather than mis-coercing.
+    expect(
+      normalizeToolArgs(
+        'run_command',
+        {
+          CommandLine: '8000',
+          WaitMsBeforeAsync: '1.5',
+          TimeoutSec: '   ',
+          IsDaemon: 'yes',
+        },
+        schemas,
+      ),
+    ).toEqual({
+      CommandLine: '8000',
+      WaitMsBeforeAsync: '1.5',
+      TimeoutSec: '   ',
+      IsDaemon: 'yes',
+    });
+  });
+});
+
+describe('resolveUndeclaredToolAlias & live Antigravity OpenCode schema normalization', () => {
+  it('resolves undeclared OpenCode tool aliases only when target is declared in non-empty schemas', () => {
+    const agSchemas = new Map<string, unknown>([
+      ['run_command', {}],
+      ['read_file', {}],
+      ['write_file', {}],
+      ['edit_file', {}],
+      ['grep_search', {}],
+      ['find_by_name', {}],
+      ['search_web', {}],
+      ['read_url_content', {}],
+      ['ask_question', {}],
+      ['invoke_subagent', {}],
+    ]);
+
+    expect(resolveUndeclaredToolAlias('shell', agSchemas)).toBe('run_command');
+    expect(resolveUndeclaredToolAlias('bash', agSchemas)).toBe('run_command');
+    expect(resolveUndeclaredToolAlias('read', agSchemas)).toBe('read_file');
+    expect(resolveUndeclaredToolAlias('write', agSchemas)).toBe('write_file');
+    expect(resolveUndeclaredToolAlias('edit', agSchemas)).toBe('edit_file');
+    expect(resolveUndeclaredToolAlias('grep', agSchemas)).toBe('grep_search');
+    expect(resolveUndeclaredToolAlias('glob', agSchemas)).toBe('find_by_name');
+    expect(resolveUndeclaredToolAlias('websearch', agSchemas)).toBe('search_web');
+    expect(resolveUndeclaredToolAlias('webfetch', agSchemas)).toBe('read_url_content');
+    expect(resolveUndeclaredToolAlias('question', agSchemas)).toBe('ask_question');
+    expect(resolveUndeclaredToolAlias('subagent', agSchemas)).toBe('invoke_subagent');
+    expect(resolveUndeclaredToolAlias('task', agSchemas)).toBe('invoke_subagent');
+
+    // Legacy Antigravity fallbacks
+    const legacySchemas = new Map<string, unknown>([
+      ['view_file', {}],
+      ['write_to_file', {}],
+      ['replace_file_content', {}],
+      ['list_dir', {}],
+    ]);
+    expect(resolveUndeclaredToolAlias('read', legacySchemas)).toBe('view_file');
+    expect(resolveUndeclaredToolAlias('write', legacySchemas)).toBe('write_to_file');
+    expect(resolveUndeclaredToolAlias('edit', legacySchemas)).toBe('replace_file_content');
+    expect(resolveUndeclaredToolAlias('glob', legacySchemas)).toBe('list_dir');
+
+    // Never override an explicitly declared tool, empty schemas, undefined schemas, or constructor keys
+    const withRead = new Map<string, unknown>([
+      ['read', {}],
+      ['read_file', {}],
+    ]);
+    expect(resolveUndeclaredToolAlias('read', withRead)).toBe('read');
+    expect(resolveUndeclaredToolAlias('shell', undefined)).toBe('shell');
+    expect(resolveUndeclaredToolAlias('shell', new Map())).toBe('shell');
+    expect(resolveUndeclaredToolAlias('constructor', agSchemas)).toBe('constructor');
+  });
+
+  it('normalizes OpenCode shell/read/write/edit args to live Antigravity schemas idempotently', () => {
+    const schemas = new Map<string, unknown>([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: {
+            CommandLine: { type: 'string' },
+            WaitMsBeforeAsync: { type: 'integer' },
+            toolSummary: { type: 'string' },
+          },
+          required: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+        },
+      ],
+      [
+        'read_file',
+        {
+          type: 'object',
+          properties: {
+            Path: { type: 'string' },
+            StartLine: { type: 'integer' },
+            EndLine: { type: 'integer' },
+          },
+          required: ['Path'],
+        },
+      ],
+      [
+        'write_file',
+        {
+          type: 'object',
+          properties: {
+            Path: { type: 'string' },
+            Content: { type: 'string' },
+            Overwrite: { type: 'boolean' },
+          },
+          required: ['Path', 'Content'],
+        },
+      ],
+      [
+        'edit_file',
+        {
+          type: 'object',
+          properties: {
+            Path: { type: 'string' },
+            Target: { type: 'string' },
+            Replacement: { type: 'string' },
+          },
+          required: ['Path', 'Target', 'Replacement'],
+        },
+      ],
+    ]);
+
+    const shellInput = {
+      command: 'Get-ChildItem',
+      description: 'List files',
+      workdir: "C:\\Users\\Vitech\\it's dir",
+      timeout: 120000,
+    };
+    const shellSnap = structuredClone(shellInput);
+    const expectedCmd =
+      process.platform === 'win32'
+        ? "Set-Location -LiteralPath 'C:\\Users\\Vitech\\it''s dir' -ErrorAction Stop; Get-ChildItem"
+        : "cd 'C:\\Users\\Vitech\\it'\\''s dir' && Get-ChildItem";
+    const shellOut = normalizeToolArgs('run_command', shellInput, schemas);
+    expect(shellOut).toEqual({
+      CommandLine: expectedCmd,
+      toolSummary: 'List files',
+      WaitMsBeforeAsync: 10000,
+    });
+    expect(shellInput).toEqual(shellSnap);
+    expect(normalizeToolArgs('run_command', shellOut, schemas)).toEqual(shellOut);
+
+    // Synthesize required WaitMsBeforeAsync & toolSummary when missing and clamp lower bound 250 -> 500
+    expect(normalizeToolArgs('run_command', { command: 'npm test' }, schemas)).toEqual({
+      CommandLine: 'npm test',
+      WaitMsBeforeAsync: 5000,
+      toolSummary: 'Run shell command',
+    });
+    expect(normalizeToolArgs('run_command', { CommandLine: 'echo ok', WaitMsBeforeAsync: '250', toolSummary: 'Check' }, schemas)).toEqual({
+      CommandLine: 'echo ok',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Check',
+    });
+    // Invalid non-undefined required WaitMsBeforeAsync (null / "1.5") and canonical undefined CommandLine must repair cleanly
+    expect(
+      normalizeToolArgs('run_command', { CommandLine: undefined, command: 'echo ok', WaitMsBeforeAsync: null }, schemas),
+    ).toEqual({
+      CommandLine: 'echo ok',
+      WaitMsBeforeAsync: 5000,
+      toolSummary: 'Run shell command',
+    });
+    expect(
+      normalizeToolArgs('run_command', { CommandLine: 'echo ok', WaitMsBeforeAsync: '1.5', toolSummary: 'Check' }, schemas),
+    ).toEqual({
+      CommandLine: 'echo ok',
+      WaitMsBeforeAsync: 5000,
+      toolSummary: 'Check',
+    });
+    const expectedFoldedCwd =
+      process.platform === 'win32'
+        ? "Set-Location -LiteralPath '/repo' -ErrorAction Stop; npm test"
+        : "cd '/repo' && npm test";
+    expect(normalizeToolArgs('run_command', { CommandLine: 'npm test', Cwd: '/repo' }, schemas)).toEqual({
+      CommandLine: expectedFoldedCwd,
+      WaitMsBeforeAsync: 5000,
+      toolSummary: 'Run shell command',
+    });
+
+    // When Cwd IS declared, map workdir -> Cwd without altering CommandLine
+    const cwdSchema = new Map<string, unknown>([
+      [
+        'run_command',
+        {
+          type: 'object',
+          properties: { CommandLine: { type: 'string' }, Cwd: { type: 'string' } },
+        },
+      ],
+    ]);
+    expect(normalizeToolArgs('run_command', { command: 'ls', workdir: '/repo' }, cwdSchema)).toEqual({
+      CommandLine: 'ls',
+      Cwd: '/repo',
+    });
+
+    // read_file with offset/limit -> Path, StartLine, EndLine (arithmetic coerced cleanly)
+    const readOut = normalizeToolArgs('read_file', { filePath: '/a/b.ts', offset: '10', limit: '20' }, schemas);
+    expect(readOut).toEqual({
+      Path: '/a/b.ts',
+      StartLine: 10,
+      EndLine: 29,
+    });
+    expect(normalizeToolArgs('read_file', readOut, schemas)).toEqual(readOut);
+    // Zero-based OpenCode offset: 0 + limit: 50 and EndLine: undefined must compute bounded EndLine, not discard cap
+    expect(normalizeToolArgs('read_file', { filePath: '/a/b.ts', offset: 0, limit: 50 }, schemas)).toEqual({
+      Path: '/a/b.ts',
+      StartLine: 1,
+      EndLine: 50,
+    });
+    expect(
+      normalizeToolArgs('read_file', { Path: '/a/b.ts', StartLine: 1, EndLine: undefined, limit: 25 }, schemas),
+    ).toEqual({
+      Path: '/a/b.ts',
+      StartLine: 1,
+      EndLine: 25,
+    });
+    expect(normalizeToolArgs('read_file', { Path: '/a/b.ts', limit: true as never }, schemas)).toEqual({
+      Path: '/a/b.ts',
+    });
+    expect(
+      normalizeToolArgs('read_file', { Path: '/a/b.ts', StartLine: Number.MAX_SAFE_INTEGER, limit: 5 }, schemas),
+    ).toEqual({
+      Path: '/a/b.ts',
+      StartLine: Number.MAX_SAFE_INTEGER,
+    });
+
+    // write_file & edit_file
+    const writeOut = normalizeToolArgs('write_file', { filePath: '/a/b.ts', content: 'hello' }, schemas);
+    expect(writeOut).toEqual({ Path: '/a/b.ts', Content: 'hello' });
+    expect(normalizeToolArgs('write_file', writeOut, schemas)).toEqual(writeOut);
+
+    const editOut = normalizeToolArgs(
+      'edit_file',
+      { filePath: '/a/b.ts', oldString: 'old', newString: 'new' },
+      schemas,
+    );
+    expect(editOut).toEqual({ Path: '/a/b.ts', Target: 'old', Replacement: 'new' });
+    expect(normalizeToolArgs('edit_file', editOut, schemas)).toEqual(editOut);
   });
 });
