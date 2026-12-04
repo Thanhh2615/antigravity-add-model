@@ -25,6 +25,7 @@ function mapGeminiToGoogle(geminiBody, _modelName) {
     delete body.stream;
     delete body.sessionId;
     delete body.conversationId;
+    delete body.labels;
     return body;
 }
 // ─── Response Translation (Passthrough) ───────────────────────────────────
@@ -50,19 +51,38 @@ function mapGoogleChunkToGemini(chunk, _modelName) {
     if (!chunk || typeof chunk !== 'object')
         return null;
     const data = chunk;
+    const outerMetadata = {
+        ...(data.usageMetadata !== undefined ? { usageMetadata: data.usageMetadata } : {}),
+        ...(data.promptFeedback !== undefined ? { promptFeedback: data.promptFeedback } : {}),
+        ...(data.modelVersion !== undefined ? { modelVersion: data.modelVersion } : {}),
+    };
     // Extract first candidate
-    if (!data.candidates || data.candidates.length === 0)
-        return null;
+    if (!data.candidates || data.candidates.length === 0) {
+        if (Object.keys(outerMetadata).length === 0)
+            return null;
+        return {
+            content: { parts: [], role: 'model' },
+            index: 0,
+            ...outerMetadata,
+        };
+    }
     const candidate = data.candidates[0];
-    // Check if there's actual content to emit
+    const candidateMetadata = {
+        ...(candidate.safetyRatings !== undefined ? { safetyRatings: candidate.safetyRatings } : {}),
+        ...(candidate.groundingMetadata !== undefined ? { groundingMetadata: candidate.groundingMetadata } : {}),
+        ...(candidate.citationMetadata !== undefined ? { citationMetadata: candidate.citationMetadata } : {}),
+        ...(candidate.urlContextMetadata !== undefined ? { urlContextMetadata: candidate.urlContextMetadata } : {}),
+    };
+    // Check if there's actual content or metadata to emit
     const parts = candidate.content?.parts;
     if (!parts || parts.length === 0) {
-        // Might be a final chunk with just finishReason
-        if (candidate.finishReason) {
+        if (candidate.finishReason || Object.keys(candidateMetadata).length > 0 || Object.keys(outerMetadata).length > 0) {
             return {
                 content: { parts: [], role: 'model' },
-                finishReason: candidate.finishReason,
+                ...(candidate.finishReason ? { finishReason: candidate.finishReason } : {}),
                 index: candidate.index ?? 0,
+                ...candidateMetadata,
+                ...outerMetadata,
             };
         }
         return null;
@@ -71,7 +91,8 @@ function mapGoogleChunkToGemini(chunk, _modelName) {
         content: candidate.content,
         finishReason: candidate.finishReason || 'OTHER',
         index: candidate.index ?? 0,
-        safetyRatings: candidate.safetyRatings,
+        ...candidateMetadata,
+        ...outerMetadata,
     };
 }
 // ─── URL Helpers ──────────────────────────────────────────────────────────
@@ -89,7 +110,14 @@ function getGoogleApiUrl(baseUrl, modelName, isStream) {
     let pathname = url.pathname.replace(/\/+$/, '').replace(/:(?:streamGenerateContent|generateContent)$/, '');
     const modelsIndex = pathname.lastIndexOf('/models/');
     const existingModel = modelsIndex >= 0 ? pathname.slice(modelsIndex + 8) : '';
-    const chosenModel = (modelName || '').replace(/^models\//, '') || decodeURIComponent(existingModel);
+    let decodedExisting = existingModel;
+    try {
+        decodedExisting = decodeURIComponent(existingModel);
+    }
+    catch {
+        decodedExisting = existingModel;
+    }
+    const chosenModel = (modelName || '').replace(/^models\//, '') || decodedExisting;
     if (!chosenModel)
         throw new Error('Google endpoint requires a model name');
     if (modelsIndex >= 0)

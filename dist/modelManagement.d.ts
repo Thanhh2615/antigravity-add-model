@@ -1,4 +1,5 @@
 import { ModelStore, ModelEntry, SecretCodec } from './modelStore';
+import type { CustomModelPricing } from './modelCatalogManifest';
 import { loginGoogleAccount, GoogleLoginOptions } from './googleOAuth';
 import { prepareGoogleAccount } from './googleOnboarding';
 import { GoogleAccount, GooglePoolOptions, refreshGoogleAccount, fetchGoogleQuota } from './googleAccounts';
@@ -27,10 +28,11 @@ export interface DiscoveredModel {
     maxOutputTokens?: number;
     supportsVision?: boolean;
     supportsThinking?: boolean;
+    pricing?: CustomModelPricing;
 }
 export declare function checkedUrl(value: string): URL;
 /** Small bounded requests, no credential forwarding across redirects. */
-export declare function requestJson(urlValue: string, headers?: Record<string, string>, allowUnauthorized?: boolean): Promise<{
+export declare function requestJson(urlValue: string, headers?: Record<string, string>, allowUnauthorized?: boolean, method?: 'GET' | 'POST', body?: string, timeoutMs?: number): Promise<{
     status: number;
     data: unknown;
 }>;
@@ -48,6 +50,7 @@ export declare function createModelManager(directory: string, codec: SecretCodec
     saveModel: (model: ModelEntry) => {
         success: boolean;
     };
+    syncCatalog: () => void;
     presets: () => readonly import("./providers").ProviderPreset[];
     discoverModels: (input: ProbeParams) => Promise<{
         success: boolean;

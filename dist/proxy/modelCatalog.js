@@ -150,6 +150,58 @@ function mergeOrchestratorModelRoles(upstream, roles) {
         },
     };
 }
+const EFFORT_SUFFIX_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const THINKING_DISPLAY_NAME = {
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'Extra',
+    max: 'Max',
+};
+function buildCustomGroupedModels(entries, existingGrouped) {
+    const buckets = new Map();
+    for (const entry of entries) {
+        const match = entry.slug.match(/^(.+)-(low|medium|high|xhigh|max)$/);
+        if (!match)
+            continue;
+        const groupKey = match[1];
+        const suffix = match[2];
+        if (Object.prototype.hasOwnProperty.call(existingGrouped, groupKey))
+            continue;
+        let map = buckets.get(groupKey);
+        if (!map) {
+            map = new Map();
+            buckets.set(groupKey, map);
+        }
+        if (!map.has(suffix))
+            map.set(suffix, entry);
+    }
+    const customGrouped = {};
+    for (const [groupKey, bySuffix] of buckets) {
+        const orderedSuffixes = EFFORT_SUFFIX_ORDER.filter((s) => bySuffix.has(s));
+        if (orderedSuffixes.length < 2)
+            continue;
+        const firstEntry = bySuffix.get(orderedSuffixes[0]);
+        const rawLabel = typeof firstEntry.mapEntry.displayName === 'string' && firstEntry.mapEntry.displayName
+            ? firstEntry.mapEntry.displayName
+            : groupKey;
+        const stripped = rawLabel.replace(/\s*\((low|medium|high|xhigh|max)(?:\s+thinking)?\)\s*$/i, '').trim();
+        const defaultThinkingSuffix = orderedSuffixes.includes('medium')
+            ? 'medium'
+            : orderedSuffixes.includes('high')
+                ? 'high'
+                : orderedSuffixes[0];
+        customGrouped[groupKey] = {
+            displayName: stripped || groupKey,
+            supportedThinkingLevels: orderedSuffixes.map((thinkingSuffix) => ({
+                thinkingSuffix,
+                thinkingDisplayName: THINKING_DISPLAY_NAME[thinkingSuffix],
+            })),
+            defaultThinkingSuffix,
+        };
+    }
+    return customGrouped;
+}
 /** Preserve native metadata while advertising only configured custom models in every response shape. */
 function mergeCloudCodeCatalog(upstream, entries) {
     const result = upstream && typeof upstream === 'object' && !Array.isArray(upstream)
@@ -178,16 +230,23 @@ function mergeCloudCodeCatalog(upstream, entries) {
         result.models = Object.fromEntries(entries.map((entry) => [entry.slug, { ...entry.mapEntry }]));
     if (!entries.length)
         return result;
+    const existingGrouped = result.groupedModels && typeof result.groupedModels === 'object' && !Array.isArray(result.groupedModels)
+        ? result.groupedModels
+        : {};
+    const customGrouped = buildCustomGroupedModels(entries, existingGrouped);
+    if (Object.keys(customGrouped).length > 0) {
+        result.groupedModels = { ...existingGrouped, ...customGrouped };
+    }
     const ids = [...new Set(entries.map((entry) => entry.slug))];
     const sorts = Array.isArray(result.agentModelSorts) ? result.agentModelSorts : [];
     let attached = false;
     result.agentModelSorts = sorts.map((sort) => {
-        if (!sort || typeof sort !== 'object' || !Array.isArray(sort.groups))
+        if (attached || !sort || typeof sort !== 'object' || !Array.isArray(sort.groups))
             return sort;
         return {
             ...sort,
             groups: sort.groups.map((group) => {
-                if (!group || typeof group !== 'object')
+                if (attached || !group || typeof group !== 'object')
                     return group;
                 const original = group;
                 if (!Array.isArray(original.modelIds))

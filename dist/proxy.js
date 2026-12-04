@@ -42,7 +42,15 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.setLanguageServerPortResolver = setLanguageServerPortResolver;
+exports.toProtoInt32 = toProtoInt32;
+exports.resolveModelProviderForCatalog = resolveModelProviderForCatalog;
+exports.catalogThinkingConfig = catalogThinkingConfig;
 exports.loadCustomModels = loadCustomModels;
+exports.resolveFileData = resolveFileData;
+exports.readVarint = readVarint;
+exports.encodeVarint = encodeVarint;
+exports.parseProto = parseProto;
+exports.encodeProtoBuf = encodeProtoBuf;
 exports.startProxy = startProxy;
 exports.stopProxy = stopProxy;
 exports.getProxyPort = getProxyPort;
@@ -98,6 +106,7 @@ const nativeSubagentResponse_1 = require("./proxy/nativeSubagentResponse");
 const googlePoolFailover_1 = require("./proxy/googlePoolFailover");
 let languageServerPortResolver;
 let languageServerRoutingEnabled = false;
+let aicodeMendelActive = false;
 /** Registered by the desktop with its own live language-server port getter. */
 function setLanguageServerPortResolver(resolve) {
     languageServerPortResolver = resolve;
@@ -112,9 +121,126 @@ function currentLanguageServerPort() {
         return undefined;
     }
 }
-// Dynamic imports (stays require for Electron-specific modules)
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const cryptoStore = require('./cryptoStore');
+const cryptoStore = __importStar(require("./cryptoStore"));
+function decompressBuffer(buffer, encodingHeader) {
+    const rawEncoding = Array.isArray(encodingHeader) ? encodingHeader.join(',') : encodingHeader || '';
+    const encodings = rawEncoding
+        .split(',')
+        .map((entry) => entry.trim().toLowerCase())
+        .filter((entry) => entry && entry !== 'identity')
+        .reverse();
+    if (encodings.length === 0)
+        return buffer;
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const zlib = require('zlib');
+        let current = buffer;
+        for (const enc of encodings) {
+            if (enc === 'gzip' || enc === 'x-gzip')
+                current = zlib.gunzipSync(current, { maxOutputLength: 64 * 1024 * 1024 });
+            else if (enc === 'deflate')
+                current = zlib.inflateSync(current, { maxOutputLength: 64 * 1024 * 1024 });
+            else if (enc === 'br')
+                current = zlib.brotliDecompressSync(current, { maxOutputLength: 64 * 1024 * 1024 });
+        }
+        return current;
+    }
+    catch (e) {
+        electron_log_1.default.error('[Proxy] Response decompression failed:', e);
+        return buffer;
+    }
+}
+function resolveFormatForCatalog(model) {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const providers = require('./providers');
+        if (typeof providers?.resolveApiFormat === 'function') {
+            return providers.resolveApiFormat(model.provider, model.apiFormat);
+        }
+    }
+    catch {
+        // Strict VM sandboxes omit ./providers; fall back to equivalent format mapping.
+    }
+    if (model.apiFormat)
+        return model.apiFormat;
+    if (['anthropic', 'minimax', 'wafer', 'zai', 'deepseek', 'kimi', 'fireworks', 'lmstudio', 'llamacpp'].includes(model.provider)) {
+        return 'anthropic';
+    }
+    if (model.provider === 'google' || model.provider === 'google-cloudcode')
+        return 'google';
+    return 'openai';
+}
+function fallbackEstimateTokens(body) {
+    let chars = 0;
+    const countParts = (parts) => {
+        if (!Array.isArray(parts))
+            return;
+        for (const part of parts) {
+            if (!part || typeof part !== 'object')
+                continue;
+            const obj = part;
+            if (typeof obj.text === 'string')
+                chars += obj.text.length;
+            else if (obj.functionCall || obj.functionResponse)
+                chars += JSON.stringify(obj).length;
+            else if (obj.inlineData)
+                chars += 256 * 4;
+        }
+    };
+    if (body.systemInstruction && typeof body.systemInstruction === 'object') {
+        countParts(body.systemInstruction.parts);
+    }
+    if (Array.isArray(body.contents)) {
+        for (const item of body.contents) {
+            if (item && typeof item === 'object')
+                countParts(item.parts);
+        }
+    }
+    if (Array.isArray(body.tools) && body.tools.length > 0)
+        chars += JSON.stringify(body.tools).length;
+    return Math.max(1, Math.ceil(chars / 4));
+}
+function estimateCustomModelTokens(body) {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const requestOptions = require('./proxy/requestOptions');
+        if (typeof requestOptions?.estimateRequestTokens === 'function') {
+            return requestOptions.estimateRequestTokens(body);
+        }
+    }
+    catch {
+        // Strict VM sandboxes omit ./proxy/requestOptions; fall back to deterministic estimate.
+    }
+    return fallbackEstimateTokens(body);
+}
+const RPC_STATUS_BY_HTTP = {
+    400: 'INVALID_ARGUMENT',
+    401: 'UNAUTHENTICATED',
+    403: 'PERMISSION_DENIED',
+    404: 'NOT_FOUND',
+    413: 'INVALID_ARGUMENT',
+    429: 'RESOURCE_EXHAUSTED',
+    500: 'INTERNAL',
+    502: 'UNAVAILABLE',
+    503: 'UNAVAILABLE',
+    504: 'DEADLINE_EXCEEDED',
+};
+function writeJsonError(res, status, message, rpcStatus) {
+    if (stoppingProxy || res.destroyed || res.writableEnded || res.socket?.destroyed)
+        return;
+    if (res.headersSent) {
+        res.destroy();
+        return;
+    }
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+        error: {
+            code: status,
+            status: rpcStatus || RPC_STATUS_BY_HTTP[status] || 'UNKNOWN',
+            message,
+        },
+    }));
+}
 // ─── Model Helpers ────────────────────────────────────────────────────────
 function getCustomModelsPath() {
     const geminiDir = serviceDataDirectory || path.join(require('electron').app.getPath('home'), '.gemini', 'antigravity');
@@ -132,10 +258,15 @@ function modelIdentities(models, upstream) {
                 configured.push(model);
             }
         }
-        return new Map((0, modelIdentity_1.allocateModelIdentities)(path.dirname(getCustomModelsPath()), configured, upstream).map((identity) => [
-            identity.name,
-            identity,
-        ]));
+        const dataDir = path.dirname(getCustomModelsPath());
+        const allocated = (0, modelIdentity_1.allocateModelIdentities)(dataDir, configured, upstream);
+        try {
+            (0, modelStore_1.writeCustomModelCatalog)?.(dataDir, configured, allocated);
+        }
+        catch {
+            // Best-effort catalog manifest sync.
+        }
+        return new Map(allocated.map((identity) => [identity.name, identity]));
     }
     catch (error) {
         electron_log_1.default.error('[Proxy] Native model identities unavailable; custom models remain accessible by their direct aliases:', error);
@@ -164,6 +295,113 @@ function matchCustomModel(models, ...selectors) {
                 selector === identity.placeholderValue));
     });
 }
+function advertisedMaxTokens(model, cap) {
+    if (model.contextWindow)
+        return cap.maxTokens;
+    const combined = `${model.name || ''} ${model.externalModelName || ''}`;
+    if (cap.isClaude ||
+        /gemini/i.test(combined) ||
+        model.provider === 'google' ||
+        model.provider === 'google-cloudcode') {
+        return cap.maxTokens;
+    }
+    return 128000;
+}
+function mapListedCustomModel(model, includeSampling = false) {
+    const cap = (0, modelUtils_1.detectModelCapabilities)(model);
+    return {
+        name: model.name,
+        version: '1.0',
+        displayName: model.displayName,
+        description: model.description,
+        ...getAdvertisedModelCapabilities(model),
+        inputTokenLimit: toProtoInt32(advertisedMaxTokens(model, cap), 128000),
+        outputTokenLimit: toProtoInt32(cap.maxOutputTokens, 16384),
+        supportedGenerationMethods: ['generateContent', 'countTokens'],
+        ...(includeSampling ? { temperature: 0.7, topP: 0.9, topK: 40 } : {}),
+    };
+}
+function isReservedCustomSelector(dataDir, allConfiguredModels, ...selectors) {
+    const matchedAny = matchCustomModel(allConfiguredModels, ...selectors);
+    if (matchedAny && matchedAny.enabled === false)
+        return true;
+    for (const raw of selectors) {
+        if (typeof raw !== 'string')
+            continue;
+        const stripped = raw.trim().replace(/^models\//, '');
+        if (!stripped)
+            continue;
+        if (stripped.startsWith('custom-'))
+            return true;
+        if ((0, modelIdentity_1.isOwnedCustomPlaceholder)(dataDir, stripped))
+            return true;
+        if (allConfiguredModels.some((m) => m.enabled === false && m.name.replace(/^models\//, '') === stripped)) {
+            return true;
+        }
+    }
+    return false;
+}
+const PROTO_INT32_MAX = 2147483647;
+function toProtoInt32(value, fallback) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        const floored = Math.floor(value);
+        if (floored >= 1)
+            return Math.min(PROTO_INT32_MAX, floored);
+    }
+    return fallback;
+}
+// google/internal/cloud/code/v1internal/model_configs.proto defines ModelDetails.thinking_level as int32.
+// ccpa.BuildRequest casts ModelInfo.ThinkingLevel directly to
+// google/cloud/aiplatform/master/content.proto GenerationConfig.ThinkingConfig.ThinkingLevel.
+const THINKING_LEVEL_BY_EFFORT = {
+    low: 1,
+    medium: 2,
+    high: 3,
+    minimal: 4,
+    max: 6,
+    ultra: 6,
+    xhigh: 7,
+};
+function resolveModelProviderForCatalog(model) {
+    const format = resolveFormatForCatalog(model);
+    const nativeGoogle = !model.gateway &&
+        (model.apiFormat === 'google' || (!model.apiFormat && ['google', 'google-cloudcode'].includes(model.provider)));
+    const combined = `${model.name || ''} ${model.externalModelName || ''}`;
+    if (nativeGoogle || (format === 'google' && /\bgemini\b/i.test(combined)))
+        return 'MODEL_PROVIDER_GOOGLE';
+    if (model.provider === 'anthropic' || format === 'anthropic' || /\bclaude\b/i.test(combined)) {
+        return 'MODEL_PROVIDER_ANTHROPIC';
+    }
+    if (model.provider === 'deepseek' || /\bdeepseek\b/i.test(combined))
+        return 'MODEL_PROVIDER_DEEPSEEK';
+    if (model.provider === 'xai' || /\bgrok\b/i.test(combined))
+        return 'MODEL_PROVIDER_XAI';
+    if (model.provider === 'kimi' || /\b(kimi|moonshot)\b/i.test(combined))
+        return 'MODEL_PROVIDER_KIMI';
+    if (model.provider === 'glm' || /\b(glm|chatglm|zhipu)\b/i.test(combined))
+        return 'MODEL_PROVIDER_GLM';
+    return 'MODEL_PROVIDER_OPENAI';
+}
+function catalogThinkingConfig(model, cap) {
+    if (!cap.isThinking || model.reasoningEffort === 'none')
+        return {};
+    const thinkingLevel = model.reasoningEffort && Object.prototype.hasOwnProperty.call(THINKING_LEVEL_BY_EFFORT, model.reasoningEffort)
+        ? THINKING_LEVEL_BY_EFFORT[model.reasoningEffort]
+        : undefined;
+    const result = {};
+    if (thinkingLevel !== undefined)
+        result.thinkingLevel = thinkingLevel;
+    if (typeof model.thinkingBudget === 'number' && Number.isFinite(model.thinkingBudget) && Math.floor(model.thinkingBudget) >= 1) {
+        const budget = toProtoInt32(model.thinkingBudget, 8192);
+        result.thinkingBudget = budget;
+        result.minThinkingBudget = Math.min(1024, budget);
+    }
+    else if (thinkingLevel === undefined) {
+        result.thinkingBudget = 8192;
+        result.minThinkingBudget = 1024;
+    }
+    return result;
+}
 function customCloudCodeCatalog(upstream = {}) {
     const models = loadCustomModels();
     const identities = modelIdentities(models, upstream);
@@ -177,18 +415,22 @@ function customCloudCodeCatalog(upstream = {}) {
         const nativeCap = (0, modelUtils_1.nativeCatalogCapabilities)(model);
         const modelExperiments = (0, modelUtils_1.nativeModelExperiments)(model);
         const capabilities = getAdvertisedModelCapabilities(model);
+        const maxTokens = toProtoInt32(model.contextWindow ? nativeCap.maxTokens : advertisedMaxTokens(model, cap), 128000);
+        const maxOutputTokens = toProtoInt32(cap.maxOutputTokens, 16384);
         return {
             slug,
             mapEntry: {
                 displayName: labels.get(model.name),
+                ...(model.description ? { description: model.description } : {}),
                 ...capabilities,
+                ...catalogThinkingConfig(model, cap),
                 recommended: true,
-                maxTokens: nativeCap.maxTokens,
-                maxOutputTokens: cap.maxOutputTokens,
+                maxTokens,
+                maxOutputTokens,
                 tokenizerType: 'LLAMA_WITH_SPECIAL',
                 model: identity.placeholderId,
                 apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                modelProvider: 'MODEL_PROVIDER_GOOGLE',
+                modelProvider: resolveModelProviderForCatalog(model),
                 // IDE 2.5.5 otherwise summarizes custom chats with its built-in M50.
                 // Use its per-model checkpoint configuration so the selected custom
                 // model receives the native summary request and its effort override.
@@ -200,8 +442,8 @@ function customCloudCodeCatalog(upstream = {}) {
                 displayName: labels.get(model.name),
                 description: model.description,
                 ...capabilities,
-                inputTokenLimit: cap.maxTokens,
-                outputTokenLimit: cap.maxOutputTokens,
+                inputTokenLimit: toProtoInt32(advertisedMaxTokens(model, cap), 128000),
+                outputTokenLimit: maxOutputTokens,
                 supportedGenerationMethods: ['generateContent', 'countTokens'],
             },
         };
@@ -209,12 +451,19 @@ function customCloudCodeCatalog(upstream = {}) {
 }
 function getAdvertisedModelCapabilities(model) {
     const cap = (0, modelUtils_1.detectModelCapabilities)(model);
+    const format = resolveFormatForCatalog(model);
+    const supportsPdf = format === 'anthropic' || format === 'google';
+    const requiresImageOutputOutsideFunctionResponses = format === 'openai';
     const nativeGoogle = !model.gateway &&
         (model.apiFormat === 'google' || (!model.apiFormat && ['google', 'google-cloudcode'].includes(model.provider)));
     return {
         supportsImages: cap.supportsImages,
         supportsThinking: cap.isThinking,
+        supportsThoughtCirculation: cap.isThinking,
         supportsVideo: false,
+        supportsPdf,
+        supportsEstimateTokenCounter: true,
+        requiresImageOutputOutsideFunctionResponses,
         supportedMimeTypes: {
             ...(cap.supportsImages
                 ? {
@@ -231,8 +480,11 @@ function getAdvertisedModelCapabilities(model) {
             'text/css': true,
             'text/xml': true,
             'text/csv': true,
+            'text/javascript': true,
+            'text/x-typescript': true,
+            'text/x-python': true,
             'application/json': true,
-            'application/pdf': true,
+            ...(supportsPdf ? { 'application/pdf': true } : {}),
             'application/x-javascript': true,
             'application/x-typescript': true,
             'application/x-python-code': true,
@@ -243,7 +495,7 @@ function getAdvertisedModelCapabilities(model) {
 /** Configuration files whose leftover backup has already been looked at in this process. */
 const checkedConfigBackups = new Set();
 // ─── Model Loading ────────────────────────────────────────────────────────
-function loadCustomModels() {
+function loadCustomModels(options = {}) {
     const filePath = getCustomModelsPath();
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { validateCustomModel } = require('./schemaValidator');
@@ -297,30 +549,43 @@ function loadCustomModels() {
         // looked for whatever those flags say.
         const unprotected = (value) => typeof value === 'string' && value && value !== 'none' && !/^(enc:|fallback:|local-gcm:)/.test(value);
         const retired = (value) => typeof value === 'string' && value.startsWith('fallback:');
+        const encryptedPrefix = (value) => typeof value === 'string' && /^(enc:|fallback:|local-gcm:)/.test(value);
         const accountSecrets = (m) => (m.googleAccounts || []).flatMap((account) => [account.accessToken, account.refreshToken, account.clientSecret]);
         const needsMigration = models.some((m) => (!m.encrypted && unprotected(m.apiKey)) ||
             (!m.encryptedHeaders && Object.values(m.customHeaders || {}).some(unprotected)) ||
+            (!m.encryptedHeaders && Object.values(m.customHeaders || {}).some(encryptedPrefix)) ||
             (!m.encryptedGoogleAccounts && accountSecrets(m).some(unprotected)) ||
             [m.apiKey, ...Object.values(m.customHeaders || {}), ...accountSecrets(m)].some(retired));
         if (needsMigration) {
             electron_log_1.default.info('[Proxy] Plaintext custom_models.json detected. Migrating to encrypted format...');
             const encryptedModels = cryptoStore.encryptModels(models);
             for (const model of encryptedModels) {
-                if (retired(model.apiKey))
+                if (model.apiKey && retired(model.apiKey))
                     model.apiKey = cryptoStore.protectStoredSecret(model.apiKey);
-                if (model.customHeaders && (!model.encryptedHeaders || Object.values(model.customHeaders).some(retired))) {
-                    model.customHeaders = Object.fromEntries(Object.entries(model.customHeaders).map(([name, value]) => [
-                        name,
-                        unprotected(value) || retired(value) ? cryptoStore.protectStoredSecret(value) : value,
-                    ]));
+                if (model.customHeaders &&
+                    (!model.encryptedHeaders || Object.values(model.customHeaders).some((v) => retired(v) || encryptedPrefix(v)))) {
+                    model.customHeaders = Object.fromEntries(Object.entries(model.customHeaders).map(([name, value]) => {
+                        if (unprotected(value) || retired(value))
+                            return [name, cryptoStore.protectStoredSecret(value)];
+                        if (!model.encryptedHeaders && encryptedPrefix(value)) {
+                            const recovered = cryptoStore.decryptString(value);
+                            if (recovered && !/^(DECRYPTION_FAILED|enc:|fallback:|local-gcm:)/.test(recovered)) {
+                                return [name, cryptoStore.protectStoredSecret(recovered)];
+                            }
+                        }
+                        return [name, value];
+                    }));
                     model.encryptedHeaders = true;
                 }
                 if (model.googleAccounts && (!model.encryptedGoogleAccounts || accountSecrets(model).some(retired))) {
                     model.googleAccounts = model.googleAccounts.map((account) => {
                         const encrypted = { ...account };
-                        for (const field of ['accessToken', 'refreshToken', 'clientSecret'])
-                            if (unprotected(encrypted[field]) || retired(encrypted[field]))
-                                encrypted[field] = cryptoStore.protectStoredSecret(encrypted[field]);
+                        for (const field of ['accessToken', 'refreshToken', 'clientSecret']) {
+                            const rawField = encrypted[field];
+                            if (rawField && (unprotected(rawField) || retired(rawField))) {
+                                encrypted[field] = cryptoStore.protectStoredSecret(rawField);
+                            }
+                        }
                         return encrypted;
                     });
                     model.encryptedGoogleAccounts = true;
@@ -348,14 +613,16 @@ function loadCustomModels() {
                 continue;
             }
             if (model.googleAccounts) {
+                const hadAccounts = model.googleAccounts.length > 0;
                 model.googleAccounts = model.googleAccounts.flatMap((account) => {
                     const decryptedAccount = { ...account };
                     for (const field of ['accessToken', 'refreshToken', 'clientSecret']) {
                         const value = decryptedAccount[field];
                         if (!value)
                             continue;
-                        if (model.encryptedGoogleAccounts)
+                        if (model.encryptedGoogleAccounts || encryptedPrefix(value)) {
                             decryptedAccount[field] = cryptoStore.decryptString(value);
+                        }
                         if (/^(DECRYPTION_FAILED|enc:|fallback:|local-gcm:)/.test(decryptedAccount[field] || '')) {
                             electron_log_1.default.warn('[Proxy] Skipping a Google account whose credentials could not be decrypted');
                             return [];
@@ -363,14 +630,20 @@ function loadCustomModels() {
                     }
                     return [decryptedAccount];
                 });
+                if (hadAccounts && model.googleAccounts.length === 0) {
+                    model.enabled = false;
+                    electron_log_1.default.warn('[Proxy] Disabling a model because all Google accounts failed decryption');
+                }
                 model.encryptedGoogleAccounts = false;
             }
-            if (model.encryptedHeaders && model.customHeaders) {
+            if (model.customHeaders && (model.encryptedHeaders || Object.values(model.customHeaders).some(encryptedPrefix))) {
                 model.customHeaders = Object.fromEntries(Object.entries(model.customHeaders).map(([key, value]) => {
-                    const decryptedHeader = cryptoStore.decryptString(value);
+                    const hasPrefix = encryptedPrefix(value);
+                    const decryptedHeader = model.encryptedHeaders || hasPrefix ? cryptoStore.decryptString(value) : value;
                     if (/^(DECRYPTION_FAILED|enc:|fallback:|local-gcm:)/.test(decryptedHeader || '')) {
                         model.enabled = false;
                         electron_log_1.default.warn('[Proxy] Skipping a model whose custom header could not be decrypted');
+                        return [key, ''];
                     }
                     return [key, decryptedHeader];
                 }));
@@ -383,7 +656,7 @@ function loadCustomModels() {
         for (let i = 0; i < decrypted.length; i++) {
             const validation = validateCustomModel(decrypted[i]);
             if (validation.valid) {
-                if (decrypted[i].enabled !== false && !seenNames.has(decrypted[i].name)) {
+                if ((options.includeDisabled || decrypted[i].enabled !== false) && !seenNames.has(decrypted[i].name)) {
                     seenNames.add(decrypted[i].name);
                     if (!decrypted[i].displayName || !decrypted[i].displayName.trim()) {
                         decrypted[i].displayName = (0, modelCatalog_1.fallbackModelDisplayName)(decrypted[i]);
@@ -522,6 +795,25 @@ function optedInOrchestratorRoleIds() {
     }
     return { orchestrators, executors };
 }
+/** Inspect upstream `use-aicode-mendel` read-only so diagnostics can explain why Cloud Code experiments are bypassed. */
+function inspectUpstreamExperimentsFlags(upstream) {
+    if (!upstream || typeof upstream !== 'object' || Array.isArray(upstream))
+        return;
+    const flags = upstream.flags;
+    if (!Array.isArray(flags))
+        return;
+    const mendel = flags.find((entry) => Boolean(entry) &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        entry.name === 'use-aicode-mendel');
+    if (!mendel)
+        return;
+    const active = mendel.boolValue === true || mendel.bool_value === true;
+    aicodeMendelActive = active;
+    if (active) {
+        electron_log_1.default.info('[Proxy] Upstream listExperiments enables use-aicode-mendel; Antigravity loads Orchestrator/Executor roles directly from AICode FetchConfig');
+    }
+}
 /** Forward `/v1internal:listExperiments` and append opted-in catalog IDs to `orchestrator-model-roles` only. */
 function forwardCloudCodeExperiments(req, res, body, targetUrl, roleIds) {
     const parsedUrl = new URL(req.url, targetUrl);
@@ -574,6 +866,7 @@ function forwardCloudCodeExperiments(req, res, body, targetUrl, roleIds) {
             if (googleRes.statusCode && googleRes.statusCode >= 200 && googleRes.statusCode < 300 && uncompressed) {
                 try {
                     const parsed = JSON.parse(rawBody.toString('utf8'));
+                    inspectUpstreamExperimentsFlags(parsed);
                     const merged = (0, modelCatalog_1.mergeOrchestratorModelRoles)(parsed, roleIds);
                     if (merged.changed) {
                         outBody = Buffer.from(JSON.stringify(merged.payload), 'utf8');
@@ -601,16 +894,21 @@ function forwardCloudCodeExperiments(req, res, body, targetUrl, roleIds) {
 }
 function proxyToGoogle(req, res, reqBody, nativeSubagent) {
     const generation = req.url.includes('generateContent') || req.url.includes('streamGenerateContent');
+    const quotaSummary = req.url.includes('/v1internal:retrieveUserQuotaSummary');
     const cloudCode = req.url.includes('v1internal') || req.url.includes('daily-cloudcode');
-    if (!cloudCodeRouting || !cloudCode || !generation) {
+    if (!cloudCodeRouting || !cloudCode || (!generation && !quotaSummary)) {
         forwardToGoogle(req, res, reqBody, nativeSubagent);
         return;
     }
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once('close', cancel);
-    void cloudCodeRouting
-        .resolveForGeneration(req.headers, reqBody, controller.signal)
+    const resolved = quotaSummary && !generation
+        ? cloudCodeRouting
+            .resolveForGeneration(req.headers, reqBody, controller.signal)
+            .catch(() => cloudCodeRouting.resolve(req.headers))
+        : cloudCodeRouting.resolveForGeneration(req.headers, reqBody, controller.signal);
+    void resolved
         .then((origin) => {
         if (!res.destroyed && !res.writableEnded)
             forwardToGoogle(req, res, reqBody, nativeSubagent, origin);
@@ -721,21 +1019,9 @@ function forwardToGoogle(req, res, reqBody, nativeSubagent, cloudCodeOrigin) {
             proxyRes.on('data', (chunk) => responseChunks.push(chunk));
             proxyRes.on('end', () => {
                 const fullResBody = Buffer.concat(responseChunks);
-                let text;
                 const encoding = proxyRes.headers['content-encoding'];
-                if (encoding === 'gzip') {
-                    try {
-                        const zlib = require('zlib');
-                        text = zlib.gunzipSync(fullResBody).toString('utf-8');
-                    }
-                    catch (e) {
-                        electron_log_1.default.error('[Proxy] gunzipSync failed:', e);
-                        text = fullResBody.toString('utf-8');
-                    }
-                }
-                else {
-                    text = fullResBody.toString('utf-8');
-                }
+                const textInitial = decompressBuffer(fullResBody, encoding).toString('utf-8');
+                let text = textInitial;
                 electron_log_1.default.info(`[Proxy] Response for ${req.url} (status: ${proxyRes.statusCode}, encoding: ${encoding}, length: ${text.length})`);
                 // P0-3: Response body content is NOT logged to disk. Only metadata.
                 if (cloudCodeRouting && parsedUrl.pathname === '/v1internal:loadCodeAssist') {
@@ -744,6 +1030,17 @@ function forwardToGoogle(req, res, reqBody, nativeSubagent, cloudCodeOrigin) {
                     }
                     catch {
                         /* Invalid responses must not change the account's upstream routing. */
+                    }
+                }
+                if (parsedUrl.pathname === '/v1internal:listExperiments' &&
+                    proxyRes.statusCode &&
+                    proxyRes.statusCode >= 200 &&
+                    proxyRes.statusCode < 300) {
+                    try {
+                        inspectUpstreamExperimentsFlags(JSON.parse(text));
+                    }
+                    catch {
+                        /* Invalid responses must not alter Mendel diagnostics. */
                     }
                 }
                 if (parsedUrl.pathname === '/v1internal:retrieveUserQuotaSummary' && proxyRes.statusCode === 200) {
@@ -798,8 +1095,8 @@ function forwardToGoogle(req, res, reqBody, nativeSubagent, cloudCodeOrigin) {
         }
         failForwarding(502, 'Proxy forwarding failed: ' + err.message);
     });
-    proxyReq.setTimeout(60000, () => {
-        electron_log_1.default.error('[Proxy] Google proxy request timed out after 60s');
+    proxyReq.setTimeout(isGeneration ? 300000 : 60000, () => {
+        electron_log_1.default.error(`[Proxy] Google proxy request timed out after ${isGeneration ? '300s' : '60s'}`);
         if (nativeResponse)
             nativeResponse.destroy(new Error('Google API request timed out'));
         else
@@ -817,26 +1114,31 @@ function forwardToGoogle(req, res, reqBody, nativeSubagent, cloudCodeOrigin) {
     proxyReq.end();
 }
 // ─── File Data Resolver ────────────────────────────────────────────────────
+const MAX_FILE_RESOLVE_BYTES = 20 * 1024 * 1024;
+class LocalFileValidationError extends Error {
+}
 async function resolveFileData(body, reqHeaders, downstream) {
     const contents = body.contents;
-    if (!contents)
+    if (!Array.isArray(contents))
         return;
     const authHeader = (reqHeaders['authorization'] || reqHeaders['Authorization'] || '');
     for (const item of contents) {
-        if (!item.parts)
+        if (!item || typeof item !== 'object' || !Array.isArray(item.parts))
             continue;
         for (let i = 0; i < item.parts.length; i++) {
             if (stoppingProxy || downstream.destroyed || downstream.writableEnded)
                 return;
             const p = item.parts[i];
+            if (!p || typeof p !== 'object')
+                continue;
             const fd = p.fileData;
-            if (!fd?.fileUri)
+            if (!fd || typeof fd !== 'object' || typeof fd.fileUri !== 'string' || !fd.fileUri)
                 continue;
             // Keep image bytes/URLs intact for the wire-format translator. In particular,
             // never decode a binary image as UTF-8 or send incoming Google credentials
             // to an arbitrary image URL. Remote images must be accessible to the provider.
-            if ((typeof fd.mimeType === 'string' && /^image\//i.test(fd.mimeType.trim())) ||
-                /^data:image\//i.test(fd.fileUri))
+            const normalizedMime = typeof fd.mimeType === 'string' ? fd.mimeType.split(';')[0].trim().toLowerCase() : '';
+            if (normalizedMime.startsWith('image/') || /^data:image\//i.test(fd.fileUri))
                 continue;
             try {
                 const uri = fd.fileUri;
@@ -844,8 +1146,23 @@ async function resolveFileData(body, reqHeaders, downstream) {
                 if (uri.startsWith('file://')) {
                     // Same rule as the translators: local paths only, never a network share.
                     const fp = (0, loopbackSecurity_1.localFilePath)(new URL(uri));
-                    if (fs.existsSync(fp))
+                    if (fs.existsSync(fp)) {
+                        const stat = fs.statSync(fp);
+                        if (!stat.isFile()) {
+                            throw new LocalFileValidationError('Local file URI must point to a regular file');
+                        }
+                        if (stat.size > MAX_FILE_RESOLVE_BYTES) {
+                            throw new LocalFileValidationError('Local file exceeds maximum allowed size');
+                        }
+                        if (normalizedMime === 'application/pdf') {
+                            const rawBytes = fs.readFileSync(fp);
+                            item.parts[i] = {
+                                inlineData: { mimeType: 'application/pdf', data: rawBytes.toString('base64') },
+                            };
+                            continue;
+                        }
                         fileContent = fs.readFileSync(fp, 'utf-8');
+                    }
                 }
                 else if (authHeader && (0, loopbackSecurity_1.authenticatedGoogleFileUrl)(uri)) {
                     fileContent = await downloadFileContent(uri, authHeader);
@@ -855,6 +1172,8 @@ async function resolveFileData(body, reqHeaders, downstream) {
                 }
             }
             catch (e) {
+                if (e instanceof LocalFileValidationError)
+                    throw e;
                 electron_log_1.default.warn('[Proxy] File resolve failed:', e.message);
             }
         }
@@ -880,9 +1199,43 @@ function downloadFileContent(url, authHeader) {
                 reject(new Error('HTTP ' + res.statusCode));
                 return;
             }
-            let d = '';
-            res.on('data', (c) => (d += c.toString()));
-            res.on('end', () => resolve(d));
+            let decoder;
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                const { StringDecoder } = require('string_decoder');
+                decoder = new StringDecoder('utf8');
+            }
+            catch {
+                // Strict VM sandboxes without string_decoder fall back to Buffer.concat.
+            }
+            const rawChunks = [];
+            let decodedText = '';
+            let totalBytes = 0;
+            let overflowed = false;
+            res.on('data', (c) => {
+                if (overflowed)
+                    return;
+                const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+                totalBytes += buf.length;
+                if (totalBytes > MAX_FILE_RESOLVE_BYTES) {
+                    overflowed = true;
+                    res.destroy();
+                    reject(new Error('Downloaded file exceeds maximum allowed size'));
+                    return;
+                }
+                if (decoder)
+                    decodedText += decoder.write(buf);
+                else
+                    rawChunks.push(buf);
+            });
+            res.on('end', () => {
+                if (overflowed)
+                    return;
+                if (decoder)
+                    resolve(decodedText + decoder.end());
+                else
+                    resolve(Buffer.concat(rawChunks).toString('utf8'));
+            });
         });
         request.on('error', reject);
         request.on('timeout', () => request.destroy(new Error('File download timed out')));
@@ -891,38 +1244,56 @@ function downloadFileContent(url, authHeader) {
     });
 }
 // ─── Custom Model Request Handler ─────────────────────────────────────────
-function handleCustomModelRequest(res, model, body, isStream, cloudEnvelope = true) {
+function handleCustomModelRequest(res, model, body, isStream, cloudEnvelope = true, preparedSubagent, allModels = loadCustomModels({ includeDisabled: true })) {
     if (res.destroyed || res.writableEnded || rejectDuringShutdown(res))
         return;
-    void (0, customRequest_1.runCustomModelRequest)(res, model, body, isStream, loadCustomModels(), cloudEnvelope);
+    void (0, customRequest_1.runCustomModelRequest)(res, model, body, isStream, allModels, cloudEnvelope, 'request', preparedSubagent);
 }
 function readVarint(buf, offset) {
-    let result = 0;
-    let shift = 0;
+    if (offset < 0 || offset >= buf.length) {
+        throw new RangeError('Varint offset out of bounds');
+    }
+    let result = 0n;
+    let shift = 0n;
     let bytes = 0;
     while (offset + bytes < buf.length) {
+        if (bytes >= 10) {
+            throw new RangeError('Varint exceeds 10-byte 64-bit limit');
+        }
         const byte = buf[offset + bytes];
-        result |= (byte & 0x7f) << shift;
+        if (bytes === 9 && (byte & 0x7e) !== 0) {
+            throw new RangeError('Varint overflows 64-bit unsigned integer');
+        }
+        result |= BigInt(byte & 0x7f) << shift;
         bytes++;
-        if (!(byte & 0x80))
-            break;
-        shift += 7;
+        if ((byte & 0x80) === 0) {
+            const numVal = result <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(result) : Number.MAX_SAFE_INTEGER;
+            return { value: numVal, bigValue: result, bytes };
+        }
+        shift += 7n;
     }
-    return { value: result >>> 0, bytes };
+    throw new RangeError('Truncated varint');
 }
 function encodeVarint(value) {
     const parts = [];
-    let v = value >>> 0;
+    let v = typeof value === 'bigint'
+        ? BigInt.asUintN(64, value)
+        : value < 0
+            ? BigInt.asUintN(32, BigInt(Math.trunc(value)))
+            : BigInt.asUintN(64, BigInt(Math.trunc(value)));
     do {
-        let b = v & 0x7f;
-        v >>>= 7;
-        if (v !== 0)
+        let b = Number(v & 0x7fn);
+        v >>= 7n;
+        if (v !== 0n)
             b |= 0x80;
         parts.push(b);
-    } while (v !== 0);
+    } while (v !== 0n);
     return Buffer.from(parts);
 }
 function parseProto(buf, offset, end) {
+    if (offset < 0 || end < offset || end > buf.length) {
+        throw new RangeError('Protobuf slice out of bounds');
+    }
     const fields = [];
     let pos = offset;
     while (pos < end) {
@@ -931,9 +1302,15 @@ function parseProto(buf, offset, end) {
         const tag = tagVarint.value;
         const wireType = tag & 0x07;
         const fieldNum = tag >>> 3;
+        if (fieldNum === 0)
+            throw new RangeError('Invalid protobuf field number 0');
         pos += tagVarint.bytes;
+        if (pos > end)
+            throw new RangeError('Truncated protobuf field tag');
         if (wireType === 0) {
             const v = readVarint(buf, pos);
+            if (pos + v.bytes > end)
+                throw new RangeError('Truncated protobuf varint value');
             fields.push({ tag, wireType, fieldNum, value: v.value, start, end: pos + v.bytes });
             pos += v.bytes;
         }
@@ -941,28 +1318,46 @@ function parseProto(buf, offset, end) {
             const lenVarint = readVarint(buf, pos);
             pos += lenVarint.bytes;
             const len = lenVarint.value;
-            const children = parseProto(buf, pos, pos + len);
-            const hasChildren = children.length > 0;
+            if (len < 0 || pos + len > end) {
+                throw new RangeError('Protobuf length-delimited field exceeds bounds');
+            }
+            const slice = buf.subarray(pos, pos + len);
+            let nested;
+            if (len > 0) {
+                try {
+                    const candidate = parseProto(buf, pos, pos + len);
+                    if (candidate.length > 0 && candidate[candidate.length - 1].end === pos + len) {
+                        nested = candidate;
+                    }
+                }
+                catch {
+                    nested = undefined;
+                }
+            }
             fields.push({
                 tag,
                 wireType,
                 fieldNum,
-                value: hasChildren ? children : buf.subarray(pos, pos + len),
+                value: nested ?? slice,
                 start,
                 end: pos + len,
             });
             pos += len;
         }
         else if (wireType === 1) {
+            if (pos + 8 > end)
+                throw new RangeError('Truncated protobuf 64-bit field');
             fields.push({ tag, wireType, fieldNum, value: buf.subarray(pos, pos + 8), start, end: pos + 8 });
             pos += 8;
         }
         else if (wireType === 5) {
+            if (pos + 4 > end)
+                throw new RangeError('Truncated protobuf 32-bit field');
             fields.push({ tag, wireType, fieldNum, value: buf.subarray(pos, pos + 4), start, end: pos + 4 });
             pos += 4;
         }
         else {
-            break;
+            throw new Error(`Unsupported protobuf wire type: ${wireType}`);
         }
     }
     return fields;
@@ -972,8 +1367,12 @@ function encodeProtoBuf(fields) {
     for (const field of fields) {
         const tagBuf = encodeVarint(field.tag);
         const data = field.value;
-        const lenBuf = encodeVarint(data.length);
-        parts.push(tagBuf, lenBuf, data);
+        if ((field.tag & 0x07) === 2) {
+            parts.push(tagBuf, encodeVarint(data.length), data);
+        }
+        else {
+            parts.push(tagBuf, data);
+        }
     }
     return Buffer.concat(parts);
 }
@@ -1072,12 +1471,15 @@ function handleGetAvailableModelsProxy(res, reqBody, lsUrl) {
             const customModels = loadCustomModels();
             const identities = modelIdentities(customModels);
             let modifiedBuf = responseBuf;
-            if (customModels.length > 0 && responseBuf.length > 6) {
+            if (customModels.length > 0 && responseBuf.length > 5) {
                 try {
                     const flags = responseBuf[0];
                     const msgLen = responseBuf.readUInt32BE(1);
-                    if (5 + msgLen <= responseBuf.length) {
+                    const isCompressed = (flags & 0x01) !== 0;
+                    const isTrailerFrame = (flags & 0x80) !== 0;
+                    if (!isCompressed && !isTrailerFrame && 5 + msgLen <= responseBuf.length) {
                         const msgBody = responseBuf.subarray(5, 5 + msgLen);
+                        const trailingFrames = responseBuf.subarray(5 + msgLen);
                         const parsed = parseProto(msgBody, 0, msgBody.length);
                         const modelTag = findModelEntryFieldTag(parsed);
                         if (modelTag !== null) {
@@ -1100,7 +1502,7 @@ function handleGetAvailableModelsProxy(res, reqBody, lsUrl) {
                                 const newHeader = Buffer.alloc(5);
                                 newHeader[0] = flags;
                                 newHeader.writeUInt32BE(newMsgBody.length, 1);
-                                modifiedBuf = Buffer.concat([newHeader, newMsgBody]);
+                                modifiedBuf = Buffer.concat([newHeader, newMsgBody, trailingFrames]);
                             }
                         }
                     }
@@ -1171,16 +1573,17 @@ function handleRequest(req, res) {
             status: 'ok',
             uptime: process.uptime(),
             port: proxyPort,
+            aicodeMendelActive,
             memory: {
                 rssMB: Math.round(memUsage.rss / 1024 / 1024),
                 heapUsedMB: Math.round(memUsage.heapUsed / 1024 / 1024),
                 heapTotalMB: Math.round(memUsage.heapTotal / 1024 / 1024),
             },
             state: {
-                activeStreamContexts: shared_1.activeStreamContexts.size,
-                modelToolCallIds: shared_1.modelToolCallIds.size,
-                translatedToolCalls: shared_1.translatedToolCalls.size,
-                modelReasoningContent: shared_1.modelReasoningContent.size,
+                activeStreamContexts: shared_1.activeStreamContexts?.size ?? 0,
+                modelToolCallIds: shared_1.modelToolCallIds?.size ?? 0,
+                translatedToolCalls: shared_1.translatedToolCalls?.size ?? 0,
+                modelReasoningContent: shared_1.modelReasoningContent?.size ?? 0,
             },
             timestamp: new Date().toISOString(),
         }));
@@ -1280,8 +1683,10 @@ function handleRequest(req, res) {
                 return;
             }
         }
+        const requestPathname = requestUrl.pathname;
+        const dataDirectory = path.dirname(getCustomModelsPath());
         // 2. Intercept /v1beta/models or /v1/models list request
-        if (req.method === 'GET' && (req.url.endsWith('/models') || req.url.includes('/models?'))) {
+        if (req.method === 'GET' && /^\/(?:v1|v1beta)\/models\/?$/.test(requestPathname)) {
             electron_log_1.default.info('[Proxy] Intercepting models list request');
             const targetUrl = 'https://generativelanguage.googleapis.com';
             const parsedUrl = new URL(req.url, targetUrl);
@@ -1292,44 +1697,48 @@ function handleRequest(req, res) {
             delete mdlHeaders['connection'];
             delete mdlHeaders['accept-encoding'];
             const mdlOptions = { method: 'GET', headers: mdlHeaders };
+            let responded = false;
+            const sendFallbackModels = (logPrefix, detail) => {
+                if (responded || stoppingProxy || res.destroyed || res.writableEnded || res.headersSent || res.socket?.destroyed)
+                    return;
+                responded = true;
+                if (detail !== undefined)
+                    electron_log_1.default.error(logPrefix, detail);
+                const customModels = loadCustomModels();
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    models: customModels.map((m) => mapListedCustomModel(m)),
+                }));
+            };
             const googleReq = https.request(parsedUrl, mdlOptions, (googleRes) => {
-                // P0-5: Timeout for models list forward request (30s)
-                googleReq.setTimeout(30000, () => {
-                    electron_log_1.default.error('[Proxy] Models list forward request timed out');
-                    googleReq.destroy();
-                    if (!res.headersSent) {
-                        const customModels = loadCustomModels();
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({
-                            models: customModels.map((m) => ({
-                                name: m.name,
-                                displayName: m.displayName,
-                                description: m.description,
-                                ...getAdvertisedModelCapabilities(m),
-                                supportedGenerationMethods: ['generateContent'],
-                            })),
-                        }));
-                    }
+                const chunks = [];
+                let totalBytes = 0;
+                const maxModelsBytes = 8 * 1024 * 1024;
+                googleRes.on('error', (err) => {
+                    sendFallbackModels('[Proxy] Google models list stream error:', err);
                 });
-                let googleBody = '';
-                googleRes.on('data', (chunk) => (googleBody += chunk));
+                googleRes.on('data', (chunk) => {
+                    if (responded)
+                        return;
+                    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                    totalBytes += buf.length;
+                    if (totalBytes > maxModelsBytes) {
+                        googleReq.destroy();
+                        sendFallbackModels('[Proxy] Google models list response exceeded 8 MB cap; returning custom models only');
+                        return;
+                    }
+                    chunks.push(buf);
+                });
                 googleRes.on('end', () => {
+                    if (responded || stoppingProxy || res.destroyed || res.writableEnded || res.headersSent)
+                        return;
+                    responded = true;
                     try {
+                        const rawBuf = Buffer.concat(chunks);
+                        const googleBody = decompressBuffer(rawBuf, googleRes.headers?.['content-encoding']).toString('utf8');
                         const googleJson = JSON.parse(googleBody);
                         const customModels = loadCustomModels();
-                        const mappedCustom = customModels.map((m) => ({
-                            name: m.name,
-                            version: '1.0',
-                            displayName: m.displayName,
-                            description: m.description,
-                            ...getAdvertisedModelCapabilities(m),
-                            inputTokenLimit: (0, modelUtils_1.detectModelCapabilities)(m).maxTokens,
-                            outputTokenLimit: (0, modelUtils_1.detectModelCapabilities)(m).maxOutputTokens,
-                            supportedGenerationMethods: ['generateContent', 'countTokens'],
-                            temperature: 0.7,
-                            topP: 0.9,
-                            topK: 40,
-                        }));
+                        const mappedCustom = customModels.map((m) => mapListedCustomModel(m, true));
                         if (googleJson.models) {
                             googleJson.models = [...mappedCustom, ...googleJson.models];
                         }
@@ -1343,43 +1752,84 @@ function handleRequest(req, res) {
                     catch (err) {
                         electron_log_1.default.error('[Proxy] Google list models failed, returning custom models list only:', err);
                         const customModels = loadCustomModels();
-                        const mappedCustom = customModels.map((m) => ({
-                            name: m.name,
-                            version: '1.0',
-                            displayName: m.displayName,
-                            description: m.description,
-                            ...getAdvertisedModelCapabilities(m),
-                            inputTokenLimit: (0, modelUtils_1.detectModelCapabilities)(m).maxTokens,
-                            outputTokenLimit: (0, modelUtils_1.detectModelCapabilities)(m).maxOutputTokens,
-                            supportedGenerationMethods: ['generateContent', 'countTokens'],
-                        }));
                         res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ models: mappedCustom }));
+                        res.end(JSON.stringify({ models: customModels.map((m) => mapListedCustomModel(m)) }));
                     }
                 });
             });
+            googleReq.setTimeout(30000, () => {
+                electron_log_1.default.error('[Proxy] Models list forward request timed out');
+                googleReq.destroy();
+                sendFallbackModels('[Proxy] Returning custom models only after timeout');
+            });
             googleReq.on('error', (err) => {
-                if (stoppingProxy || res.destroyed || res.writableEnded || res.socket?.destroyed)
-                    return;
-                electron_log_1.default.error('[Proxy] Google models list request error:', err);
-                const customModels = loadCustomModels();
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                    models: customModels.map((m) => ({
-                        name: m.name,
-                        displayName: m.displayName,
-                        description: m.description,
-                        ...getAdvertisedModelCapabilities(m),
-                        supportedGenerationMethods: ['generateContent'],
-                    })),
-                }));
+                sendFallbackModels('[Proxy] Google models list request error:', err);
+            });
+            res.once?.('close', () => {
+                if (!res.writableFinished)
+                    googleReq.destroy();
             });
             trackUpstream(googleReq);
             googleReq.end();
             return;
         }
-        // 3. Intercept Cloud Code generation stream or non-stream requests
-        const isCloudCodeStream = req.url.includes('/v1internal:streamGenerateContent') || req.url.includes('/v1internal:generateContent');
+        // 2b. Intercept single custom model GET metadata lookup (/v1/models/<id> or /v1beta/models/<id>)
+        const singleModelMatch = req.method === 'GET' ? requestPathname.match(/^\/(?:v1|v1beta)\/(models\/.+?)$/) : null;
+        if (singleModelMatch && !/:(generateContent|streamGenerateContent|countTokens)$/.test(requestPathname)) {
+            let decodedModelName;
+            try {
+                decodedModelName = decodeURIComponent(singleModelMatch[1]);
+            }
+            catch {
+                writeJsonError(res, 400, 'Invalid model URL encoding');
+                return;
+            }
+            const customModels = loadCustomModels();
+            const allConfiguredModels = loadCustomModels({ includeDisabled: true });
+            const matched = matchCustomModel(customModels, decodedModelName);
+            if (matched) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(mapListedCustomModel(matched, true)));
+                return;
+            }
+            if (isReservedCustomSelector(dataDirectory, allConfiguredModels, decodedModelName)) {
+                writeJsonError(res, 404, `Custom model '${decodedModelName}' is disabled or unavailable.`);
+                return;
+            }
+            proxyToGoogle(req, res, fullBody);
+            return;
+        }
+        // 3a. Intercept Cloud Code countTokens requests
+        if (req.method === 'POST' && requestPathname === '/v1internal:countTokens') {
+            try {
+                const reqJson = JSON.parse(bodyStr);
+                const modelName = reqJson.model;
+                const modelId = reqJson.modelId ?? reqJson.model_id;
+                const customModels = loadCustomModels();
+                const allConfiguredModels = loadCustomModels({ includeDisabled: true });
+                const matchedCustom = matchCustomModel(customModels, modelName, modelId);
+                if (matchedCustom) {
+                    const countBody = (reqJson.request && typeof reqJson.request === 'object'
+                        ? reqJson.request
+                        : reqJson);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ totalTokens: estimateCustomModelTokens(countBody) }));
+                    return;
+                }
+                if (isReservedCustomSelector(dataDirectory, allConfiguredModels, modelName, modelId)) {
+                    writeJsonError(res, 404, 'Requested custom model is disabled or unavailable.');
+                    return;
+                }
+                proxyToGoogle(req, res, fullBody);
+                return;
+            }
+            catch {
+                writeJsonError(res, 400, 'Invalid Cloud Code countTokens request body');
+                return;
+            }
+        }
+        // 3b. Intercept Cloud Code generation stream or non-stream requests
+        const isCloudCodeStream = requestPathname === '/v1internal:streamGenerateContent' || requestPathname === '/v1internal:generateContent';
         if (req.method === 'POST' && isCloudCodeStream) {
             try {
                 const reqJson = JSON.parse(bodyStr);
@@ -1388,6 +1838,7 @@ function handleRequest(req, res) {
                 electron_log_1.default.info(`[Proxy] Cloud Code generation request model: ${modelName}, modelId: ${modelId}, url: ${req.url}, bodyKeys: ${Object.keys(reqJson).join(',')}`);
                 {
                     const customModels = loadCustomModels();
+                    const allConfiguredModels = loadCustomModels({ includeDisabled: true });
                     const actualGeminiBody = { ...(reqJson.request || reqJson) };
                     if (typeof reqJson.sessionId === 'string')
                         actualGeminiBody.sessionId = reqJson.sessionId;
@@ -1396,17 +1847,30 @@ function handleRequest(req, res) {
                     if (!actualGeminiBody.labels && reqJson.labels && typeof reqJson.labels === 'object')
                         actualGeminiBody.labels = reqJson.labels;
                     const requestedCustomModel = matchCustomModel(customModels, modelName, modelId);
-                    const prepared = subagentRouting_1.subagentRouting.prepareRequest(actualGeminiBody, (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, selector)?.name, requestedCustomModel?.name);
+                    const prepared = subagentRouting_1.subagentRouting.prepareRequest(actualGeminiBody, (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, selector)?.name, requestedCustomModel?.name);
                     const matchedCustomModel = prepared.modelName
-                        ? (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, prepared.modelName)
+                        ? (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, prepared.modelName)
                         : requestedCustomModel;
+                    if (prepared.modelName && !matchedCustomModel) {
+                        writeJsonError(res, 503, `Subagent target model '${prepared.modelName}' is disabled or unavailable.`);
+                        return;
+                    }
                     if (matchedCustomModel) {
                         electron_log_1.default.info(`[Proxy] Intercepting Cloud Code generation for custom model: ${modelName} => ${matchedCustomModel.displayName}`);
-                        const isStream = req.url.includes('streamGenerateContent') || req.url.includes('alt=sse');
+                        const isStream = requestPathname === '/v1internal:streamGenerateContent' || req.url.includes('alt=sse');
                         // Resolve fileData URIs then route to translator
-                        resolveFileData(prepared.body, req.headers, res).then(() => {
-                            handleCustomModelRequest(res, matchedCustomModel, prepared.body, isStream);
+                        resolveFileData(prepared.body, req.headers, res)
+                            .then(() => {
+                            handleCustomModelRequest(res, matchedCustomModel, prepared.body, isStream, true, prepared, allConfiguredModels);
+                        })
+                            .catch((err) => {
+                            electron_log_1.default.warn('[Proxy] File resolution failed:', err?.message || String(err));
+                            writeJsonError(res, 400, err?.message || 'Failed to resolve attached file data.');
                         });
+                        return;
+                    }
+                    if (isReservedCustomSelector(dataDirectory, allConfiguredModels, modelName, modelId)) {
+                        writeJsonError(res, 404, 'Requested custom model is disabled or unavailable.');
                         return;
                     }
                     // Restore history and expose custom subagent selectors to native parents,
@@ -1420,7 +1884,7 @@ function handleRequest(req, res) {
                     proxyToGoogle(req, res, Buffer.from(JSON.stringify(forwarded)), hasSubagentTool(actualGeminiBody)
                         ? {
                             context: prepared.context,
-                            resolve: (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, selector)?.name,
+                            resolve: (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, selector)?.name,
                         }
                         : undefined);
                     return;
@@ -1428,59 +1892,91 @@ function handleRequest(req, res) {
             }
             catch (err) {
                 if (err instanceof subagentRouting_1.SubagentRoutingError) {
-                    res.writeHead(err.status, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ error: { message: err.message } }));
+                    writeJsonError(res, err.status, err.message);
                     return;
                 }
                 electron_log_1.default.error('[Proxy] Failed to parse Cloud Code stream body:', err);
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: { message: 'Invalid Cloud Code generation request body' } }));
+                writeJsonError(res, 400, 'Invalid Cloud Code generation request body');
                 return;
             }
         }
-        // 4. Intercept standard generateContent / streamGenerateContent request
-        const generateMatch = req.url.match(/\/(?:v1|v1beta)\/(models\/[^:]+):generateContent/);
-        const streamMatch = req.url.match(/\/(?:v1|v1beta)\/(models\/[^:]+):streamGenerateContent/);
-        const isGenerate = !!generateMatch;
-        const isStandardStream = !!streamMatch;
-        if (req.method === 'POST' && (isGenerate || isStandardStream)) {
+        // 4. Intercept standard generateContent / streamGenerateContent / countTokens request
+        const standardMatch = requestPathname.match(/^\/(?:v1|v1beta)\/(models\/.+?):(generateContent|streamGenerateContent|countTokens)$/);
+        const standardAction = standardMatch?.[2];
+        const isStandardStream = standardAction === 'streamGenerateContent';
+        if (req.method === 'POST' && standardMatch) {
             let matchedModelName;
             try {
-                matchedModelName = decodeURIComponent(isGenerate ? generateMatch[1] : streamMatch[1]);
+                matchedModelName = decodeURIComponent(standardMatch[1]);
             }
             catch {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: { message: 'Invalid model URL encoding' } }));
+                writeJsonError(res, 400, 'Invalid model URL encoding');
                 return;
             }
             const customModels = loadCustomModels();
+            const allConfiguredModels = loadCustomModels({ includeDisabled: true });
+            if (standardAction === 'countTokens') {
+                try {
+                    const parsedCountBody = JSON.parse(bodyStr);
+                    const matchedCustom = matchCustomModel(customModels, matchedModelName);
+                    if (matchedCustom) {
+                        const countTarget = (parsedCountBody.generateContentRequest &&
+                            typeof parsedCountBody.generateContentRequest === 'object'
+                            ? parsedCountBody.generateContentRequest
+                            : parsedCountBody);
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ totalTokens: estimateCustomModelTokens(countTarget) }));
+                        return;
+                    }
+                    if (isReservedCustomSelector(dataDirectory, allConfiguredModels, matchedModelName)) {
+                        writeJsonError(res, 404, `Custom model '${matchedModelName}' is disabled or unavailable.`);
+                        return;
+                    }
+                    proxyToGoogle(req, res, fullBody);
+                    return;
+                }
+                catch {
+                    writeJsonError(res, 400, 'Invalid JSON countTokens request body');
+                    return;
+                }
+            }
             try {
                 const geminiBody = JSON.parse(bodyStr);
                 const requestedCustomModel = matchCustomModel(customModels, matchedModelName);
-                const prepared = subagentRouting_1.subagentRouting.prepareRequest(geminiBody, (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, selector)?.name, requestedCustomModel?.name);
+                const prepared = subagentRouting_1.subagentRouting.prepareRequest(geminiBody, (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, selector)?.name, requestedCustomModel?.name);
                 const matchedCustomModel = prepared.modelName
-                    ? (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, prepared.modelName)
+                    ? (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, prepared.modelName)
                     : requestedCustomModel;
+                if (prepared.modelName && !matchedCustomModel) {
+                    writeJsonError(res, 503, `Subagent target model '${prepared.modelName}' is disabled or unavailable.`);
+                    return;
+                }
                 if (matchedCustomModel) {
-                    resolveFileData(prepared.body, req.headers, res).then(() => {
-                        handleCustomModelRequest(res, matchedCustomModel, prepared.body, isStandardStream, false);
+                    resolveFileData(prepared.body, req.headers, res)
+                        .then(() => {
+                        handleCustomModelRequest(res, matchedCustomModel, prepared.body, isStandardStream, false, prepared, allConfiguredModels);
+                    })
+                        .catch((err) => {
+                        electron_log_1.default.warn('[Proxy] File resolution failed:', err?.message || String(err));
+                        writeJsonError(res, 400, err?.message || 'Failed to resolve attached file data.');
                     });
+                    return;
+                }
+                if (isReservedCustomSelector(dataDirectory, allConfiguredModels, matchedModelName)) {
+                    writeJsonError(res, 404, `Custom model '${matchedModelName}' is disabled or unavailable.`);
                     return;
                 }
                 proxyToGoogle(req, res, Buffer.from(JSON.stringify({ ...geminiBody, contents: prepared.body.contents, tools: prepared.body.tools })), hasSubagentTool(geminiBody)
                     ? {
                         context: prepared.context,
-                        resolve: (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, selector)?.name,
+                        resolve: (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allConfiguredModels, selector)?.name,
                     }
                     : undefined);
                 return;
             }
             catch (e) {
                 electron_log_1.default.error('[Proxy] JSON parse error in request body:', e);
-                res.writeHead(e instanceof subagentRouting_1.SubagentRoutingError ? e.status : 400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                    error: { message: e instanceof subagentRouting_1.SubagentRoutingError ? e.message : 'Invalid JSON request body' },
-                }));
+                writeJsonError(res, e instanceof subagentRouting_1.SubagentRoutingError ? e.status : 400, e instanceof subagentRouting_1.SubagentRoutingError ? e.message : 'Invalid JSON request body');
                 return;
             }
         }
@@ -1505,6 +2001,7 @@ async function startProxy(options = {}) {
     }
     serviceDataDirectory = options.dataDirectory ? path.resolve(options.dataDirectory) : undefined;
     languageServerRoutingEnabled = options.allowLanguageServerRouting !== false;
+    aicodeMendelActive = false;
     shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     cloudCodeRouting = options.ideCloudCodeRouting ? new cloudCodeRouting_1.CloudCodeRouting() : undefined;
     const requiredPort = options.port ?? (0, listen_1.getRequiredProxyPort)(require('electron').app.getAppPath());
@@ -1523,6 +2020,12 @@ async function startProxy(options = {}) {
     startingProxy = (0, listen_1.listenProxy)(newServer, requiredPort ?? 50999, requiredPort === undefined)
         .then((port) => {
         proxyPort = port;
+        try {
+            (0, modelStore_1.syncCustomModelCatalogFromDisk)?.(path.dirname(getCustomModelsPath()));
+        }
+        catch {
+            // Best-effort startup catalog manifest sync.
+        }
         electron_log_1.default.info(`[Proxy] Server listening on http://127.0.0.1:${proxyPort}`);
         return proxyPort;
     })
@@ -1576,6 +2079,7 @@ function stopProxy() {
         stopUpstreams();
         // Final native responses may create routing markers while shutdown drains.
         subagentRouting_1.subagentRouting.clear();
+        aicodeMendelActive = false;
         server = null;
         proxyPort = 0;
     })().finally(() => {

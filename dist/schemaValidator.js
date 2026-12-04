@@ -97,9 +97,16 @@ function validateCustomModel(model) {
         }
     }
     const name = m.name;
-    // Validate model name format: should start with "models/" or be a valid path
+    // Validate model name format: should start with "models/" or be a valid path with a non-empty suffix
     if (!name.startsWith('models/') && !name.includes('/')) {
         return { valid: false, error: 'Model name must start with "models/"' };
+    }
+    const suffix = name.slice(name.lastIndexOf('/') + 1).trim();
+    if (name.startsWith('/') ||
+        name.endsWith('/') ||
+        !suffix ||
+        (name.startsWith('models/') && !name.slice('models/'.length).trim())) {
+        return { valid: false, error: 'Model name must include a non-empty identifier after "/"' };
     }
     const provider = m.provider;
     // Validate provider is one of the supported types
@@ -124,15 +131,11 @@ function validateCustomModel(model) {
     catch (e) {
         return { valid: false, error: `Invalid API URL: ${e.message}` };
     }
-    // Validate optional fields
-    if (m.externalModelName && typeof m.externalModelName !== 'string') {
-        return { valid: false, error: 'externalModelName must be a string' };
-    }
-    if (m.displayName && typeof m.displayName !== 'string') {
-        return { valid: false, error: 'displayName must be a string' };
-    }
-    if (m.apiKey && typeof m.apiKey !== 'string') {
-        return { valid: false, error: 'apiKey must be a string' };
+    // Validate optional string fields (reject falsy non-strings such as false, 0, or null)
+    for (const field of ['externalModelName', 'displayName', 'apiKey', 'description']) {
+        if (m[field] !== undefined && typeof m[field] !== 'string') {
+            return { valid: false, error: `${field} must be a string` };
+        }
     }
     if (m.allowUnauthorized !== undefined && typeof m.allowUnauthorized !== 'boolean') {
         return { valid: false, error: 'allowUnauthorized must be a boolean' };
@@ -187,6 +190,16 @@ function validateCustomModel(model) {
     if (m.contextWindow !== undefined && m.maxOutputTokens !== undefined && Number(m.maxOutputTokens) >= Number(m.contextWindow)) {
         return { valid: false, error: 'maxOutputTokens must be smaller than contextWindow' };
     }
+    const format = (0, providers_1.resolveApiFormat)(provider, m.apiFormat);
+    if (format === 'anthropic' && m.thinkingBudget !== undefined) {
+        const budget = Number(m.thinkingBudget);
+        if (budget > 0 && budget < 1024) {
+            return { valid: false, error: 'Anthropic thinkingBudget must be at least 1024 (or 0 to disable)' };
+        }
+        if (budget > 0 && m.maxOutputTokens !== undefined && budget >= Number(m.maxOutputTokens)) {
+            return { valid: false, error: 'Anthropic thinkingBudget must be smaller than maxOutputTokens' };
+        }
+    }
     if (m.compactionThresholdPercent !== undefined) {
         if (!Number.isSafeInteger(m.compactionThresholdPercent) || Number(m.compactionThresholdPercent) < 10 || Number(m.compactionThresholdPercent) > 90) {
             return { valid: false, error: 'compactionThresholdPercent must be an integer from 10 to 90' };
@@ -230,7 +243,13 @@ function validateCustomModel(model) {
         if (!m.customHeaders || typeof m.customHeaders !== 'object' || Array.isArray(m.customHeaders))
             return { valid: false, error: 'customHeaders must be an object' };
         for (const [key, value] of Object.entries(m.customHeaders)) {
-            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /^(host|content-length|connection|transfer-encoding)$/i.test(key) || typeof value !== 'string' || /[\r\n]/.test(value)) {
+            if (provider === 'google-cloudcode' && /^authorization$/i.test(key)) {
+                return { valid: false, error: 'customHeaders cannot override Authorization for Google Cloud Code' };
+            }
+            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) ||
+                /^(host|content-length|connection|transfer-encoding)$/i.test(key) ||
+                typeof value !== 'string' ||
+                /[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
                 return { valid: false, error: 'customHeaders contains a reserved or invalid header' };
             }
         }
@@ -269,6 +288,22 @@ function validateCustomModel(model) {
                 return { valid: false, error: 'Google account expiresAt must be a timestamp in milliseconds' };
             if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean')
                 return { valid: false, error: 'Google account enabled must be a boolean' };
+        }
+    }
+    if (m.pricing !== undefined) {
+        if (!m.pricing || typeof m.pricing !== 'object' || Array.isArray(m.pricing)) {
+            return { valid: false, error: 'pricing must be an object' };
+        }
+        const pricing = m.pricing;
+        for (const field of ['input', 'output', 'cacheRead', 'cacheWrite']) {
+            const value = pricing[field];
+            if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1000000)) {
+                return { valid: false, error: `pricing.${field} must be a non-negative finite number up to 1000000` };
+            }
+        }
+        if (pricing.currency !== undefined &&
+            (typeof pricing.currency !== 'string' || !/^[A-Za-z]{3,10}$/.test(pricing.currency.trim()))) {
+            return { valid: false, error: 'pricing.currency must be a 3 to 10 letter currency code' };
         }
     }
     if (m.googlePool !== undefined) {

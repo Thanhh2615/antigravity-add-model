@@ -11,6 +11,10 @@ export interface CustomModelConfig {
     maxOutputTokens?: number;
     supportsVision?: boolean;
     supportsThinking?: boolean;
+    reasoningEffort?: string;
+    defaultReasoningEffort?: string;
+    supportedReasoningEfforts?: string[];
+    thinkingBudget?: number;
     compactionReasoningEffort?: string;
     compactionThresholdPercent?: number;
 }
@@ -53,6 +57,8 @@ export declare function nativeModelExperiments(model: CustomModelConfig): {
  * itself always use detectModelCapabilities() and the real context window.
  */
 export declare function nativeCatalogCapabilities(model: CustomModelConfig): ModelCapabilities;
+export declare function hasActiveReasoningEffort(value: unknown): boolean;
+export declare function hasExplicitThinkingConfig(m: Partial<CustomModelConfig>): boolean;
 /**
  * Detects model capabilities from a custom model config object.
  */

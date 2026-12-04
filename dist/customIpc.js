@@ -42,6 +42,7 @@ const modelManagement_1 = require("./modelManagement");
 const modelActions_1 = require("./modelActions");
 function registerCustomModelHandlers() {
     const manager = (0, modelManagement_1.createModelManager)(path.join(electron_1.app.getPath('home'), '.gemini', 'antigravity'), cryptoStore, (url) => electron_1.shell.openExternal(url));
+    manager.syncCatalog();
     const handle = (channel, action) => {
         electron_1.ipcMain.handle(channel, async (_event, ...args) => {
             try {

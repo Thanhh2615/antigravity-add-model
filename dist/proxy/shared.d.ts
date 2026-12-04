@@ -33,6 +33,7 @@ export declare const activeStreamContexts: Map<string, StreamContext>;
 export declare const translatedToolCalls: Map<string, TranslatedCallInfo>;
 /** State entry timestamps for periodic cleanup */
 export declare const stateTimestamps: StateTimestamps;
+export declare function pruneExpiredSharedState(now?: number): void;
 export declare function touchStateTimestamp(map: Map<string, number>, key: string): void;
 export declare function startCleanupInterval(): void;
 export declare function stopCleanupInterval(): void;

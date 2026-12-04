@@ -34,6 +34,40 @@ function stripMarker(text, token) {
     const marker = `[antigravity-subagent-route:${token}]`;
     return text.split(`\n\n${marker}`).join('').split(marker).join('');
 }
+function nextSubagentCallId() {
+    return `subagent_${(0, crypto_1.randomUUID)().replace(/-/g, '').slice(0, 28)}`;
+}
+function setEntryModel(entry, value, callArgs) {
+    if (value === undefined) {
+        delete entry.Model;
+        delete entry.model;
+        return;
+    }
+    const hasUpper = 'Model' in entry;
+    const hasLower = 'model' in entry;
+    if (hasUpper)
+        entry.Model = value;
+    if (hasLower)
+        entry.model = value;
+    if (!hasUpper && !hasLower) {
+        const usesLower = ('prompt' in entry || 'typeName' in entry || Array.isArray(callArgs?.subagents)) &&
+            !('Prompt' in entry || 'TypeName' in entry || Array.isArray(callArgs?.Subagents));
+        entry[usesLower ? 'model' : 'Model'] = value;
+    }
+}
+function stripEntryPromptMarkers(entry, token) {
+    if (typeof entry.Prompt === 'string')
+        entry.Prompt = stripMarker(entry.Prompt, token);
+    if (typeof entry.prompt === 'string')
+        entry.prompt = stripMarker(entry.prompt, token);
+}
+function appendEntryPromptMarker(entry, token) {
+    const suffix = `\n\n[antigravity-subagent-route:${token}]`;
+    if (typeof entry.Prompt === 'string')
+        entry.Prompt += suffix;
+    if (typeof entry.prompt === 'string')
+        entry.prompt += suffix;
+}
 /**
  * Compaction can quote child snapshots as JSON inside an ordinary user message.
  * Their initialPrompt is history, not the current child's routing instruction.
@@ -41,33 +75,38 @@ function stripMarker(text, token) {
  * and leave malformed JSON or markers in other fields subject to normal guards.
  */
 function stripHistoricalPromptMarkers(text) {
+    if (!text.includes('{') || !text.includes('}') || (!text.includes('antigravity-subagent-route:') && !text.includes('\\u'))) {
+        return text;
+    }
+    const lastClose = text.lastIndexOf('}');
     let result = '';
     let copied = 0;
-    for (let start = 0; start < text.length; start++) {
-        if (text[start] !== '{')
-            continue;
+    for (let start = text.indexOf('{'); start !== -1 && start < lastClose; start = text.indexOf('{', start + 1)) {
         let depth = 1;
         let quoted = false;
         let end = start + 1;
-        for (; end < text.length && depth; end++) {
+        for (; end < text.length && depth > 0; end++) {
             const char = text[end];
             if (quoted && char === '\\')
                 end++;
             else if (char === '"')
                 quoted = !quoted;
+            else if (quoted && (char === '\n' || char === '\r')) {
+                depth = -1;
+                break;
+            }
             else if (!quoted && char === '{')
                 depth++;
             else if (!quoted && char === '}')
                 depth--;
         }
-        if (depth)
-            break;
+        if (depth !== 0)
+            continue;
         const json = text.slice(start, end);
         try {
             JSON.parse(json);
         }
         catch {
-            start = end - 1;
             continue;
         }
         const strings = /"(?:\\.|[^"\\])*"/g;
@@ -178,6 +217,15 @@ class SubagentRoutingBridge {
         this.bindings.clear();
         this.expiredScopes.clear();
     }
+    touch(map, key, entry) {
+        entry.touched = this.now();
+        map.delete(key);
+        map.set(key, entry);
+    }
+    markExpiredScope(scope) {
+        this.expiredScopes.delete(scope);
+        this.expiredScopes.add(scope);
+    }
     prune() {
         const time = this.now();
         for (const map of [this.calls, this.markers]) {
@@ -190,13 +238,13 @@ class SubagentRoutingBridge {
         for (const [scope, binding] of this.bindings) {
             if (time - binding.touched >= this.ttlMs || !this.markers.has(binding.token)) {
                 this.bindings.delete(scope);
-                this.expiredScopes.add(scope);
+                this.markExpiredScope(scope);
             }
         }
         while (this.bindings.size > this.maxEntries) {
             const scope = this.bindings.keys().next().value;
             this.bindings.delete(scope);
-            this.expiredScopes.add(scope);
+            this.markExpiredScope(scope);
         }
         while (this.expiredScopes.size > this.maxEntries)
             this.expiredScopes.delete(this.expiredScopes.values().next().value);
@@ -232,10 +280,10 @@ class SubagentRoutingBridge {
     bind(scope, token, httpModelName) {
         const intent = this.validateBinding(scope, token);
         intent.childScope = scope;
-        intent.touched = this.now();
+        this.touch(this.markers, token, intent);
         this.expiredScopes.delete(scope);
         const prevHttpModel = this.bindings.get(scope)?.httpModelName;
-        this.bindings.set(scope, {
+        this.touch(this.bindings, scope, {
             token,
             modelName: intent.modelName,
             httpModelName: httpModelName ?? prevHttpModel,
@@ -291,18 +339,19 @@ class SubagentRoutingBridge {
             modelName = this.requireBoundModel(intent.modelName, resolve);
             if (context.stable)
                 this.bind(context.scope, token, requestModelName);
-            intent.touched = this.now();
+            this.touch(this.markers, token, intent);
         }
         if (!modelName && context.stable) {
             if (this.expiredScopes.has(context.scope))
                 throw new SubagentRoutingError('This subagent model route has expired. Start a new subagent from its parent.');
             const binding = this.bindings.get(context.scope);
             if (binding) {
-                this.requireMarker(binding.token).touched = this.now();
+                const markerState = this.requireMarker(binding.token);
+                this.touch(this.markers, binding.token, markerState);
                 modelName = this.requireBoundModel(binding.modelName, resolve);
                 if (binding.httpModelName)
                     context.httpModelName = binding.httpModelName;
-                binding.touched = this.now();
+                this.touch(this.bindings, context.scope, binding);
             }
         }
         this.restoreHistory(prepared, context);
@@ -361,22 +410,23 @@ class SubagentRoutingBridge {
                     const markerStates = [];
                     const entryMarkers = new Map();
                     let expired = false;
+                    const callArgs = object(call.args);
                     for (let index = 0; index < entries.length; index++) {
                         const entry = entries[index];
                         if (!entry)
                             continue;
-                        if (typeof entry.Prompt !== 'string' && typeof entry.prompt === 'string') {
-                            entry.Prompt = entry.prompt;
-                        }
-                        if (typeof entry.Prompt !== 'string')
+                        const entryTokens = [
+                            ...new Set([
+                                ...(typeof entry.Prompt === 'string' ? tokens(entry.Prompt) : []),
+                                ...(typeof entry.prompt === 'string' ? tokens(entry.prompt) : []),
+                            ]),
+                        ];
+                        if (!entryTokens.length)
                             continue;
-                        const entryTokens = tokens(entry.Prompt);
                         if (entryTokens.length > 1)
                             throw new SubagentRoutingError('Ambiguous subagent routing in conversation history.');
                         for (const token of entryTokens) {
-                            entry.Prompt = stripMarker(entry.Prompt, token);
-                            if (typeof entry.prompt === 'string')
-                                entry.prompt = stripMarker(entry.prompt, token);
+                            stripEntryPromptMarkers(entry, token);
                             const state = this.markers.get(token);
                             // Restarted/expired history must not lock the parent out of
                             // starting a fresh child. Only current child ingress fails closed.
@@ -388,16 +438,8 @@ class SubagentRoutingBridge {
                                 throw new SubagentRoutingError('Subagent tool history belongs to another parent conversation.');
                             markerStates.push(state);
                             entryMarkers.set(index, token);
-                            if (state.selector === undefined) {
-                                delete entry.Model;
-                                delete entry.model;
-                            }
-                            else {
-                                entry.Model = state.selector;
-                                if ('model' in entry)
-                                    entry.model = state.selector;
-                            }
-                            state.touched = this.now();
+                            setEntryModel(entry, state.selector, callArgs);
+                            this.touch(this.markers, token, state);
                         }
                     }
                     const ids = new Set(markerStates.map((state) => callKey(state.scope, state.toolId)));
@@ -431,23 +473,12 @@ class SubagentRoutingBridge {
                         if (!entry || !intent.token)
                             continue;
                         const state = this.requireMarker(intent.token);
-                        if (intent.selector === undefined) {
-                            delete entry.Model;
-                            delete entry.model;
-                        }
-                        else {
-                            entry.Model = intent.selector;
-                            if ('model' in entry)
-                                entry.model = intent.selector;
-                        }
-                        if (typeof entry.Prompt === 'string')
-                            entry.Prompt = stripMarker(entry.Prompt, intent.token);
-                        if (typeof entry.prompt === 'string' && entry.prompt !== entry.Prompt) {
-                            entry.prompt = stripMarker(entry.prompt, intent.token);
-                        }
-                        state.touched = this.now();
+                        setEntryModel(entry, intent.selector, callArgs);
+                        stripEntryPromptMarkers(entry, intent.token);
+                        this.touch(this.markers, intent.token, state);
                     }
-                    saved.touched = this.now();
+                    if (key)
+                        this.touch(this.calls, key, saved);
                 }
                 const response = object(part.functionResponse);
                 if (response?.name !== 'invoke_subagent')
@@ -524,8 +555,10 @@ class SubagentRoutingBridge {
         if (intents.filter((intent) => intent.modelName).length > Math.min(128, this.maxEntries))
             throw new SubagentRoutingError('Too many custom-model subagents were requested in one tool call.', 400);
         const originalDigest = digest(call.args);
-        let id = identifier(call.id) ?? `subagent_${(0, crypto_1.randomUUID)().split('-').join('')}`;
-        const previous = this.calls.get(callKey(context.scope, id));
+        const callArgs = object(call.args);
+        let id = identifier(call.id) ?? nextSubagentCallId();
+        const previousKey = callKey(context.scope, id);
+        const previous = this.calls.get(previousKey);
         // Providers sometimes repeat the same completed call in a final chunk.
         if (previous?.requestId === context.requestId && previous.originalDigest === originalDigest) {
             for (let index = 0; index < entries.length; index++) {
@@ -534,21 +567,16 @@ class SubagentRoutingBridge {
                     continue;
                 const state = this.requireMarker(intent.token);
                 this.requireBoundModel(state.modelName, resolve);
-                entries[index].Model = 'inherit';
-                if ('model' in entries[index])
-                    entries[index].model = 'inherit';
-                if (typeof entries[index].Prompt === 'string') {
-                    entries[index].Prompt += `\n\n[antigravity-subagent-route:${intent.token}]`;
-                }
-                if (typeof entries[index].prompt === 'string' && entries[index].prompt !== entries[index].Prompt) {
-                    entries[index].prompt += `\n\n[antigravity-subagent-route:${intent.token}]`;
-                }
+                this.touch(this.markers, intent.token, state);
+                setEntryModel(entries[index], 'inherit', callArgs);
+                appendEntryPromptMarker(entries[index], intent.token);
             }
+            this.touch(this.calls, previousKey, previous);
             call.id = previous.toolId;
             return;
         }
         if (previous)
-            id = `subagent_${(0, crypto_1.randomUUID)().split('-').join('')}`;
+            id = nextSubagentCallId();
         call.id = id;
         for (let index = 0; index < entries.length; index++) {
             const intent = intents[index];
@@ -565,17 +593,12 @@ class SubagentRoutingBridge {
                 parentHttpModelName: context.httpModelName ?? context.modelName,
                 touched: this.now(),
             });
-            entries[index].Model = 'inherit';
-            if ('model' in entries[index])
-                entries[index].model = 'inherit';
-            if (typeof entries[index].Prompt === 'string') {
-                entries[index].Prompt += `\n\n[antigravity-subagent-route:${token}]`;
-            }
-            if (typeof entries[index].prompt === 'string' && entries[index].prompt !== entries[index].Prompt) {
-                entries[index].prompt += `\n\n[antigravity-subagent-route:${token}]`;
-            }
+            setEntryModel(entries[index], 'inherit', callArgs);
+            appendEntryPromptMarker(entries[index], token);
         }
-        this.calls.set(callKey(context.scope, id), {
+        const storedKey = callKey(context.scope, id);
+        this.calls.delete(storedKey);
+        this.calls.set(storedKey, {
             scope: context.scope,
             toolId: id,
             requestId: context.requestId,

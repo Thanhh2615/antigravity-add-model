@@ -1,3 +1,10 @@
+import { writeCustomModelCatalog } from './modelCatalogManifest';
+export { writeCustomModelCatalog };
+/**
+ * Startup sync helper: writes custom_model_catalog.json if custom_models.json exists,
+ * using a read-only identity snapshot so custom_model_identities.json is never created prematurely.
+ */
+export declare function syncCustomModelCatalogFromDisk(dataDirectory: string): boolean;
 export interface ReasoningEffortTarget {
     name: string;
     provider?: string;
@@ -29,15 +36,21 @@ export declare function writeJsonAtomic(filename: string, value: unknown): void;
 export declare function isMaskedSecret(value: unknown): boolean;
 export declare function decodeSecret(value: string | undefined, codec: SecretCodec): string;
 export declare function redactModel(model: ModelEntry): ModelEntry;
-/** All writes are synchronous atomic read/modify/write operations, including bulk imports. */
+/** All writes are atomic read/modify/write operations serialized per store path. */
 export declare class ModelStore {
     readonly filename: string;
     readonly codec: SecretCodec;
     readonly pendingAccount?: (id: string) => Record<string, unknown> | undefined;
+    private static readonly activeWrites;
+    private static readonly writeQueues;
     constructor(filename: string, codec: SecretCodec, pendingAccount?: (id: string) => Record<string, unknown> | undefined);
+    private lockKey;
+    private withWriteLock;
+    runSerialized<T>(task: () => Promise<T> | T): Promise<T>;
     read(): ModelEntry[];
     list(): ModelEntry[];
     private prepare;
+    private syncCatalog;
     save(input: ModelEntry & {
         originalName?: string;
         copyFrom?: string;

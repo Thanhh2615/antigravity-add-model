@@ -44,6 +44,7 @@ const modelManagement_1 = require("./modelManagement");
 const modelActions_1 = require("./modelActions");
 const proxy_1 = require("./proxy");
 const modelDelegation_1 = require("./modelDelegation");
+const DEFAULT_BODY_TIMEOUT_MS = 10000;
 function equalSecret(actual, expected) {
     if (typeof actual !== 'string')
         return false;
@@ -54,18 +55,54 @@ function equalSecret(actual, expected) {
 function equalToken(actual, expected) {
     return equalSecret(actual, `Bearer ${expected}`);
 }
+function readBoundedBody(req, limit, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let length = 0;
+        let settled = false;
+        const finish = (err, value) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            req.off('data', onData);
+            req.off('end', onEnd);
+            req.off('error', onError);
+            req.off('aborted', onAborted);
+            if (err)
+                reject(err);
+            else
+                resolve(value);
+        };
+        const onData = (chunk) => {
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            length += bytes.length;
+            if (length > limit) {
+                req.pause();
+                finish(Object.assign(new Error('Management request exceeds limit'), { status: 413 }));
+                return;
+            }
+            chunks.push(bytes);
+        };
+        const onEnd = () => finish(undefined, Buffer.concat(chunks));
+        const onError = (error) => finish(error);
+        const onAborted = () => finish(new Error('Management request aborted'));
+        const timer = setTimeout(() => {
+            req.pause();
+            finish(Object.assign(new Error('Management request body timed out'), { status: 408 }));
+        }, timeoutMs);
+        timer.unref?.();
+        req.on('data', onData);
+        req.on('end', onEnd);
+        req.on('error', onError);
+        req.on('aborted', onAborted);
+    });
+}
 /** Parsed JSON body, or undefined when it is missing, malformed or larger than the limit. */
-async function readSmallJson(req, limit) {
-    let length = 0;
-    const chunks = [];
+async function readSmallJson(req, limit, timeoutMs) {
     try {
-        for await (const chunk of req) {
-            length += chunk.length;
-            if (length > limit)
-                return undefined;
-            chunks.push(Buffer.from(chunk));
-        }
-        return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const raw = await readBoundedBody(req, limit, timeoutMs);
+        return JSON.parse(raw.toString('utf8'));
     }
     catch {
         return undefined;
@@ -98,22 +135,42 @@ async function startStandaloneService(options) {
         manager.googleLoginCancel();
         await (0, proxy_1.stopProxy)();
     };
+    const bodyTimeoutMs = options.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS;
     const actions = (0, modelActions_1.createModelActions)(manager);
-    const handleDelegation = (0, modelDelegation_1.createModelDelegation)(proxy_1.loadCustomModels);
+    const handleDelegation = (0, modelDelegation_1.createModelDelegation)(proxy_1.loadCustomModels, { bodyTimeoutMs });
     // "proxy:start -- --open" puts this on the browser command line instead of the token.
     let handoff;
     const augmentations = ['customPreload.js', 'contextUsagePreload.js'].map((name) => {
-        const preload = fs.readFileSync(path.join(__dirname, name), 'utf8');
+        const direct = path.join(__dirname, name);
+        const filename = fs.existsSync(direct) ? direct : path.resolve(__dirname, '..', 'dist', name);
+        const preload = fs.readFileSync(filename, 'utf8');
         return `(function(exports,require){\n${preload}\n})({},name=>{if(name==='electron')return {ipcRenderer:bridge};throw new Error('Unsupported module');});`;
     });
     const appScript = `${BRIDGE}\n${augmentations.join('\n')}`;
-    const respond = (res, status, value) => {
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    const respond = (res, status, value, closeConnection = false) => {
+        if (res.destroyed || res.writableEnded)
+            return;
+        if (res.headersSent) {
+            res.destroy();
+            return;
+        }
+        res.writeHead(status, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            ...(closeConnection ? { Connection: 'close' } : {}),
+        });
         res.end(JSON.stringify(value));
     };
     const handleManagement = (req, res) => {
+        let url;
+        try {
+            url = new URL(req.url || '/', 'http://127.0.0.1');
+        }
+        catch {
+            return false;
+        }
         // startProxy guards every route (including generation) before this handler.
-        if (!(req.url || '').startsWith('/_addon'))
+        if (!url.pathname.startsWith('/_addon'))
             return false;
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -124,14 +181,15 @@ async function startStandaloneService(options) {
             '/_addon/style.css': ['text/css; charset=utf-8', STYLE],
             '/_addon/app.js': ['application/javascript; charset=utf-8', appScript],
         };
-        if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(assets, req.url)) {
-            const [type, data] = assets[req.url];
+        if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(assets, url.pathname)) {
+            const [type, data] = assets[url.pathname];
             res.writeHead(200, { 'Content-Type': type });
             res.end(data);
             return true;
         }
-        if (req.method === 'POST' && req.url === '/_addon/redeem') {
-            void readSmallJson(req, 1024).then((body) => {
+        if (req.method === 'POST' && url.pathname === '/_addon/redeem') {
+            void readSmallJson(req, 1024, bodyTimeoutMs)
+                .then((body) => {
                 const pending = handoff;
                 const supplied = body?.code;
                 if (pending && Date.now() < pending.expires && equalSecret(supplied, pending.code)) {
@@ -140,6 +198,12 @@ async function startStandaloneService(options) {
                 }
                 else
                     respond(res, 401, { error: 'This sign-in code is not valid. Run proxy:start -- --open again.' });
+            })
+                .catch(() => {
+                if (!res.headersSent)
+                    respond(res, 400, { error: 'Management sign-in interrupted' });
+                else if (!res.destroyed && !res.writableEnded)
+                    res.destroy();
             });
             return true;
         }
@@ -147,14 +211,14 @@ async function startStandaloneService(options) {
             respond(res, 401, { error: 'Open the authenticated management URL from proxy:start' });
             return true;
         }
-        if (req.method === 'POST' && req.url === '/_addon/handoff') {
+        if (req.method === 'POST' && url.pathname === '/_addon/handoff') {
             handoff = { code: (0, node_crypto_1.randomBytes)(32).toString('hex'), expires: Date.now() + 60000 };
             respond(res, 200, { code: handoff.code });
             return true;
         }
         if (handleDelegation(req, res))
             return true;
-        if (req.method === 'GET' && req.url === '/_addon/health') {
+        if (req.method === 'GET' && url.pathname === '/_addon/health') {
             respond(res, 200, {
                 service: 'antigravity-model-proxy',
                 instance: options.instance,
@@ -163,35 +227,41 @@ async function startStandaloneService(options) {
             });
             return true;
         }
-        if (req.method === 'POST' && req.url === '/_addon/stop') {
+        if (req.method === 'POST' && url.pathname === '/_addon/stop') {
             respond(res, 200, { success: true });
             setImmediate(() => {
                 void stop().then(() => options.onStop?.());
             });
             return true;
         }
-        if (req.method !== 'POST' || req.url !== '/_addon/rpc') {
+        if (req.method !== 'POST' || url.pathname !== '/_addon/rpc') {
             respond(res, 404, { error: 'Unknown management route' });
             return true;
         }
-        if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+        if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
             respond(res, 415, { error: 'Expected application/json' });
             return true;
         }
         void (async () => {
-            let length = 0;
-            const chunks = [];
-            for await (const chunk of req) {
-                length += chunk.length;
-                if (length > 1024 * 1024) {
-                    respond(res, 413, { error: 'Management request exceeds 1 MB' });
+            let body;
+            try {
+                body = await readBoundedBody(req, 1024 * 1024, bodyTimeoutMs);
+            }
+            catch (error) {
+                const status = error.status;
+                if (status === 413) {
+                    respond(res, 413, { error: 'Management request exceeds 1 MB' }, true);
                     return;
                 }
-                chunks.push(Buffer.from(chunk));
+                if (status === 408) {
+                    respond(res, 408, { error: 'Management request body timed out' }, true);
+                    return;
+                }
+                throw error;
             }
             let payload;
             try {
-                payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                payload = JSON.parse(body.toString('utf8'));
             }
             catch {
                 respond(res, 400, { error: 'Invalid JSON' });
@@ -212,8 +282,12 @@ async function startStandaloneService(options) {
                 respond(res, 200, { success: false, error: error.message });
             }
         })().catch(() => {
-            if (!res.writableEnded && !res.destroyed)
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                 respond(res, 400, { error: 'Management request interrupted' });
+            }
+            else if (!res.destroyed && !res.writableEnded) {
+                res.destroy();
+            }
         });
         return true;
     };

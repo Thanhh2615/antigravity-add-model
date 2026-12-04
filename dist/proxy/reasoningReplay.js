@@ -124,28 +124,33 @@ class ReasoningReplayCache {
             return;
         const reusedHistoryGroup = body.contents?.some((content) => content.role === 'model' && Array.isArray(content.parts) && callGroup(content.parts) === group);
         let reasoning = '';
+        let overflow = false;
         for (const value of reusedHistoryGroup ? [] : parts) {
             const part = object(value);
             if (!part?.thought || typeof part.text !== 'string')
                 continue;
-            if (reasoning.length + part.text.length > MAX_ENTRY_CHARACTERS)
-                return;
+            if (reasoning.length + part.text.length > MAX_ENTRY_CHARACTERS) {
+                overflow = true;
+                reasoning = '';
+                break;
+            }
             reasoning += part.text;
         }
         const key = `${modelScope}:${group}`;
         const existing = this.entries.get(key);
         if (existing) {
-            if (existing.reasoning !== reasoning && existing.reasoning !== null) {
-                // Reused IDs with different reasoning are ambiguous until expiration; never guess.
+            if ((overflow || existing.reasoning !== reasoning) && existing.reasoning !== null) {
+                // Reused IDs with different or oversized reasoning are ambiguous until expiration; never guess.
                 this.characters -= existing.reasoning.length;
                 existing.reasoning = null;
             }
             return;
         }
-        // Empty turns and groups already present in history block later reuse, even
-        // when the earlier observation has expired or was evicted from this cache.
-        this.entries.set(key, { reasoning: reasoning || null, recordedAt: this.now() });
-        this.characters += reasoning.length;
+        // Empty turns, oversized observations, and groups already present in history block later reuse,
+        // even when the earlier observation has expired or was evicted from this cache.
+        const storedReasoning = overflow ? null : reasoning || null;
+        this.entries.set(key, { reasoning: storedReasoning, recordedAt: this.now() });
+        this.characters += storedReasoning ? storedReasoning.length : 0;
         while (this.entries.size > MAX_ENTRIES || this.characters > MAX_TOTAL_CHARACTERS) {
             this.remove(this.entries.keys().next().value);
         }

@@ -34,6 +34,8 @@ export declare class SubagentRoutingBridge {
         now?: () => number;
     });
     clear(): void;
+    private touch;
+    private markExpiredScope;
     private prune;
     private requireMarker;
     private requireModel;
@@ -51,5 +53,6 @@ export declare class SubagentRoutingBridge {
     rewriteResponse<T>(response: T, context: SubagentRoutingContext, resolve: SubagentModelResolver): T;
     private rewriteCall;
 }
+export type PreparedSubagentRequest = ReturnType<SubagentRoutingBridge['prepareRequest']>;
 export declare const subagentRouting: SubagentRoutingBridge;
 //# sourceMappingURL=subagentRouting.d.ts.map

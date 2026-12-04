@@ -29,12 +29,6 @@ interface GeminiContent {
     parts?: GeminiPart[];
     role?: string;
 }
-interface GeminiCandidate {
-    content?: GeminiContent;
-    finishReason?: string;
-    index?: number;
-    safetyRatings?: unknown[];
-}
 interface GeminiRequestBody {
     model?: string;
     modelId?: string;
@@ -71,7 +65,7 @@ export declare function mapGoogleToGemini(googleRes: unknown, _modelName: string
  *
  * Each chunk contains complete candidate objects (not deltas).
  */
-export declare function mapGoogleChunkToGemini(chunk: unknown, _modelName: string): GeminiCandidate | null;
+export declare function mapGoogleChunkToGemini(chunk: unknown, _modelName: string): Record<string, unknown> | null;
 /**
  * Constructs the correct Google AI Studio endpoint URL based on streaming mode.
  *

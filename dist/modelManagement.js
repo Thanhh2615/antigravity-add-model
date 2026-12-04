@@ -48,6 +48,35 @@ const googleOnboarding_1 = require("./googleOnboarding");
 const generationProbe_1 = require("./generationProbe");
 const schemaValidator_1 = require("./schemaValidator");
 const googleAccounts_1 = require("./googleAccounts");
+function parsePerTokenPriceToPerMillion(raw) {
+    const numeric = typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim()
+            ? Number(raw.trim())
+            : Number.NaN;
+    if (!Number.isFinite(numeric) || numeric < 0 || numeric > 1)
+        return undefined;
+    return Number((numeric * 1000000).toFixed(6));
+}
+function parseDiscoveredPricing(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return undefined;
+    const pricing = raw;
+    const input = parsePerTokenPriceToPerMillion(pricing.prompt);
+    const output = parsePerTokenPriceToPerMillion(pricing.completion);
+    const cacheRead = parsePerTokenPriceToPerMillion(pricing.input_cache_read);
+    const cacheWrite = parsePerTokenPriceToPerMillion(pricing.input_cache_write);
+    if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) {
+        return undefined;
+    }
+    return {
+        ...(input !== undefined ? { input } : {}),
+        ...(output !== undefined ? { output } : {}),
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+        currency: 'USD',
+    };
+}
 function checkedUrl(value) {
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
@@ -56,7 +85,7 @@ function checkedUrl(value) {
     return url;
 }
 /** Small bounded requests, no credential forwarding across redirects. */
-function requestJson(urlValue, headers = {}, allowUnauthorized = false) {
+function requestJson(urlValue, headers = {}, allowUnauthorized = false, method = 'GET', body, timeoutMs = 10000) {
     const url = checkedUrl(urlValue);
     return new Promise((resolve, reject) => {
         let completed = false;
@@ -71,9 +100,14 @@ function requestJson(urlValue, headers = {}, allowUnauthorized = false) {
             else
                 resolve(value);
         };
+        const requestHeaders = { Accept: 'application/json', ...headers };
+        if (body !== undefined) {
+            requestHeaders['Content-Type'] = 'application/json';
+            requestHeaders['Content-Length'] = String(Buffer.byteLength(body));
+        }
         const req = (url.protocol === 'https:' ? https : http).request(url, {
-            method: 'GET',
-            headers: { Accept: 'application/json', ...headers },
+            method,
+            headers: requestHeaders,
             rejectUnauthorized: !allowUnauthorized,
         }, (res) => {
             const chunks = [];
@@ -104,9 +138,9 @@ function requestJson(urlValue, headers = {}, allowUnauthorized = false) {
         timer = setTimeout(() => {
             finish(new Error('Connection timed out after 10 seconds'));
             req.destroy();
-        }, 10000);
+        }, timeoutMs);
         req.on('error', (error) => finish(error));
-        req.end();
+        req.end(body);
     });
 }
 function statusError(status, workersAi = false) {
@@ -168,6 +202,8 @@ function modelListUrl(apiUrl, format, provider) {
         url.searchParams.set('sub_type', 'chat');
     return url.toString();
 }
+const OPENAI_NON_CHAT_ID = /^(?:openai\/)?(?:text-embedding-|text-similarity-|text-search-|code-search-|embedding-|dall-e-|gpt-image-|chatgpt-image-|whisper-|tts-|omni-moderation-|text-moderation-|babbage-\d|davinci-\d|sora-|gpt-realtime|gpt-4o-(?:mini-)?(?:transcribe|tts|realtime)|gpt-(?:audio|image))/i;
+const positiveLimit = (...values) => values.find((value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 1000000000);
 function parseModels(data, provider) {
     if (!data || typeof data !== 'object')
         throw new Error('Provider did not return a JSON model list');
@@ -184,7 +220,6 @@ function parseModels(data, provider) {
                 : root.models || root.output?.models;
     if (!Array.isArray(items))
         throw new Error('Provider response has no model list');
-    const positiveLimit = (...values) => values.find((value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 1000000000);
     const seen = new Set();
     return items
         .filter((item) => item && typeof item === 'object')
@@ -194,16 +229,18 @@ function parseModels(data, provider) {
         (item.supportsServerless !== false &&
             (!item.state || item.state === 'READY') &&
             item.kind !== 'EMBEDDING_MODEL'))
-        .filter((item) => !['embedding', 'embeddings', 'image', 'audio', 'rerank', 'moderation'].includes(item.type))
+        .filter((item) => !Array.isArray(item.supportedGenerationMethods) ||
+        item.supportedGenerationMethods.some((m) => m === 'generateContent' || m === 'streamGenerateContent'))
+        .filter((item) => !['embedding', 'embeddings', 'image', 'audio', 'rerank', 'moderation', 'tts', 'whisper', 'video'].includes(String(item.type || '').toLowerCase()))
         .filter((item) => !Array.isArray(item.architecture?.output_modalities) || item.architecture.output_modalities.includes('text'))
         .map((item) => {
         const providerLimits = Array.isArray(item.providers)
             ? item.providers.map((value) => positiveLimit(value?.context_length))
             : [];
-        const contextWindow = positiveLimit(item.contextWindow, item.context_window, item.context_length, item.context_size, item.inputTokenLimit, item.top_provider?.context_length, item.model_info?.context_window, providerLimits.length && providerLimits.every((value) => typeof value === 'number')
+        const contextWindow = positiveLimit(item.contextWindow, item.context_window, item.context_length, item.context_size, item.inputTokenLimit, item.max_input_tokens, item.maxInputTokens, item.top_provider?.context_length, item.model_info?.context_window, providerLimits.length && providerLimits.every((value) => typeof value === 'number')
             ? Math.min(...providerLimits)
             : undefined);
-        const maxOutputTokens = positiveLimit(item.maxOutputTokens, item.max_output_tokens, item.max_completion_tokens, item.outputTokenLimit, item.top_provider?.max_completion_tokens);
+        const maxOutputTokens = positiveLimit(item.maxOutputTokens, item.max_output_tokens, item.max_completion_tokens, item.outputTokenLimit, item.top_provider?.max_completion_tokens, item.max_tokens, item.maxTokens);
         const supportsVision = typeof item.supportsVision === 'boolean'
             ? item.supportsVision
             : [item.input_modalities, item.architecture?.input_modalities, item.inference_metadata?.request_modality]
@@ -211,9 +248,12 @@ function parseModels(data, provider) {
                 ?.some((value) => typeof value === 'string' && value.toLowerCase() === 'image');
         const supportsThinking = typeof item.supportsThinking === 'boolean'
             ? item.supportsThinking
-            : Array.isArray(item.supported_parameters)
-                ? item.supported_parameters.some((value) => value === 'reasoning' || value === 'reasoning_effort')
-                : undefined;
+            : typeof item.thinking === 'boolean'
+                ? item.thinking
+                : Array.isArray(item.supported_parameters)
+                    ? item.supported_parameters.some((value) => value === 'reasoning' || value === 'reasoning_effort')
+                    : undefined;
+        const pricing = parseDiscoveredPricing(item.pricing);
         return {
             id: String(nativeWorkers ? item.name || '' : item.id || item.model || item.name || '').replace(/^models\//, ''),
             displayName: String(item.displayName || item.display_name || item.title || item.name || item.id || item.model || ''),
@@ -221,11 +261,15 @@ function parseModels(data, provider) {
             ...(maxOutputTokens ? { maxOutputTokens } : {}),
             ...(supportsVision !== undefined ? { supportsVision } : {}),
             ...(supportsThinking !== undefined ? { supportsThinking } : {}),
+            ...(pricing ? { pricing } : {}),
         };
     })
         .filter((item) => {
         if (!item.id || seen.has(item.id))
             return false;
+        if ((!provider || ['openai', 'custom', 'litellm'].includes(provider)) && OPENAI_NON_CHAT_ID.test(item.id)) {
+            return false;
+        }
         seen.add(item.id);
         return true;
     });
@@ -570,7 +614,23 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                     continue;
                 }
             }
-            else if (model.provider === 'fireworks' && data.nextPageToken) {
+            else if (format === 'anthropic' && response.data.has_more === true) {
+                const anthropicCatalog = response.data;
+                const items = Array.isArray(anthropicCatalog.data) ? anthropicCatalog.data : [];
+                const lastItem = items[items.length - 1];
+                const token = typeof anthropicCatalog.last_id === 'string' && anthropicCatalog.last_id
+                    ? anthropicCatalog.last_id
+                    : typeof lastItem?.id === 'string' && lastItem.id
+                        ? lastItem.id
+                        : '';
+                if (!token || token.length > 4096 || cursors.has(token)) {
+                    throw new Error('Provider returned an invalid model page token');
+                }
+                cursors.add(token);
+                listUrl.searchParams.set('after_id', token);
+                continue;
+            }
+            else if ((model.provider === 'fireworks' || format === 'google') && data.nextPageToken) {
                 const token = data.nextPageToken;
                 if (typeof token !== 'string' || token.length > 4096 || cursors.has(token))
                     throw new Error('Provider returned an invalid model page token');
@@ -578,9 +638,73 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                 listUrl.searchParams.set('pageToken', token);
                 continue;
             }
+            if (model.provider === 'ollama' && models.size > 0) {
+                await enrichOllamaModels(listUrl, models, headers, model.allowUnauthorized, deadline);
+            }
             return { success: true, models: [...models.values()], status: response.status };
         }
         throw new Error('Model discovery exceeded the maximum number of pages');
+    }
+    async function enrichOllamaModels(listUrl, models, headers, allowUnauthorized, deadline) {
+        const showUrl = new URL(listUrl.toString());
+        showUrl.search = '';
+        showUrl.pathname = `${showUrl.pathname.replace(/\/(?:v\d+(?:beta\d*)?\/)?models$/, '')}/api/show`;
+        const entries = [...models.values()].slice(0, 100);
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < entries.length && Date.now() < deadline) {
+                const current = entries[cursor++];
+                try {
+                    const remaining = Math.min(3000, deadline - Date.now());
+                    if (remaining <= 0)
+                        break;
+                    const res = await requestJson(showUrl.toString(), headers, allowUnauthorized, 'POST', JSON.stringify({ model: current.id }), remaining);
+                    if (res.status !== 200 || !res.data || typeof res.data !== 'object' || Array.isArray(res.data))
+                        continue;
+                    const show = res.data;
+                    if (Array.isArray(show.capabilities)) {
+                        const caps = show.capabilities.filter((c) => typeof c === 'string');
+                        if (caps.includes('embedding') && !caps.includes('completion')) {
+                            models.delete(current.id);
+                            continue;
+                        }
+                        if (caps.length > 0) {
+                            if (current.supportsVision === undefined)
+                                current.supportsVision = caps.includes('vision');
+                            if (current.supportsThinking === undefined)
+                                current.supportsThinking = caps.includes('thinking');
+                        }
+                    }
+                    else if (current.supportsVision === undefined &&
+                        Array.isArray(show.details?.families) &&
+                        show.details.families.some((f) => typeof f === 'string' && /^(?:clip|mllama)$/i.test(f))) {
+                        current.supportsVision = true;
+                    }
+                    if (current.contextWindow === undefined) {
+                        let ctx;
+                        if (show.model_info && typeof show.model_info === 'object' && !Array.isArray(show.model_info)) {
+                            const arch = typeof show.model_info['general.architecture'] === 'string'
+                                ? show.model_info['general.architecture']
+                                : undefined;
+                            ctx = positiveLimit(arch ? show.model_info[`${arch}.context_length`] : undefined, ...Object.entries(show.model_info)
+                                .filter(([key]) => key === 'context_length' || key.endsWith('.context_length'))
+                                .map(([, val]) => val));
+                        }
+                        if (!ctx && typeof show.parameters === 'string') {
+                            const match = show.parameters.match(/^\s*num_ctx\s+(\d+)\b/m);
+                            if (match)
+                                ctx = positiveLimit(Number(match[1]));
+                        }
+                        if (ctx)
+                            current.contextWindow = ctx;
+                    }
+                }
+                catch {
+                    // Best-effort metadata enrichment; keep base /v1/models discovery intact on failure.
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, entries.length) }, () => worker()));
     }
     async function gatewayModels(input) {
         const connection = resolveGateway(input);
@@ -592,6 +716,14 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
     return {
         store,
         saveModel,
+        syncCatalog: () => {
+            try {
+                (0, modelStore_1.syncCustomModelCatalogFromDisk)(directory);
+            }
+            catch {
+                // Best-effort catalog manifest sync on startup.
+            }
+        },
         presets: () => providers_1.PROVIDERS,
         discoverModels,
         createEffortVariants(name) {
@@ -606,12 +738,21 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                 ? source.supportedReasoningEfforts.filter((effort) => typeof effort === 'string')
                 : undefined;
             let efforts = ['low', 'medium', 'high'];
-            if (format === 'openai' && declared) {
-                efforts = declared.filter((effort) => effort !== 'none').slice(0, 3);
+            if (declared) {
+                efforts = declared.filter((effort) => effort !== 'none');
                 if (efforts.length === 0)
                     throw new Error('This model does not declare any enabled reasoning effort. Add at least one supported level other than none before creating variants.');
             }
-            const copies = efforts.map((effort, index) => {
+            const EFFORT_BUDGETS = {
+                minimal: 1024,
+                low: 1024,
+                medium: 4096,
+                high: 8192,
+                xhigh: 16384,
+                max: 32768,
+                ultra: 32768,
+            };
+            const copies = efforts.map((effort) => {
                 let target = `${name}-${effort}`;
                 let suffix = 2;
                 while (names.has(target))
@@ -625,9 +766,12 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
                     reasoningEffort: !declared || declared.includes(effort) ? effort : undefined,
                 };
                 if (format !== 'openai') {
-                    const budget = [1024, 4096, 8192][index];
+                    const budget = EFFORT_BUDGETS[effort] ?? 4096;
+                    const fallbackMaxOutput = source.contextWindow
+                        ? Math.max(1, Math.min(16384, Math.floor(Number(source.contextWindow) / 2)))
+                        : 16384;
                     copy.thinkingBudget = budget;
-                    copy.maxOutputTokens = Math.max(Number(source.maxOutputTokens) || 16384, budget + 1024);
+                    copy.maxOutputTokens = Math.max(Number(source.maxOutputTokens) || fallbackMaxOutput, budget + 1024);
                     if (source.contextWindow && Number(source.contextWindow) <= Number(copy.maxOutputTokens))
                         throw new Error('The configured context window is too small for these thinking budgets. Adjust the model limits first.');
                 }

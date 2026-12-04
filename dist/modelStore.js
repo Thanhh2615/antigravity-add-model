@@ -33,7 +33,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ModelStore = void 0;
+exports.ModelStore = exports.writeCustomModelCatalog = void 0;
+exports.syncCustomModelCatalogFromDisk = syncCustomModelCatalogFromDisk;
 exports.normalizeModelConfig = normalizeModelConfig;
 exports.readModelConfig = readModelConfig;
 exports.writeJsonAtomic = writeJsonAtomic;
@@ -46,6 +47,22 @@ const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
 const schemaValidator_1 = require("./schemaValidator");
 const providers_1 = require("./providers");
+const modelIdentity_1 = require("./modelIdentity");
+const modelCatalogManifest_1 = require("./modelCatalogManifest");
+Object.defineProperty(exports, "writeCustomModelCatalog", { enumerable: true, get: function () { return modelCatalogManifest_1.writeCustomModelCatalog; } });
+/**
+ * Startup sync helper: writes custom_model_catalog.json if custom_models.json exists,
+ * using a read-only identity snapshot so custom_model_identities.json is never created prematurely.
+ */
+function syncCustomModelCatalogFromDisk(dataDirectory) {
+    const resolvedDir = path.resolve(dataDirectory);
+    const modelsPath = path.join(resolvedDir, 'custom_models.json');
+    if (!fs.existsSync(modelsPath))
+        return false;
+    const models = readModelConfig(modelsPath);
+    const identities = (0, modelIdentity_1.readModelIdentitiesSnapshot)(resolvedDir, models);
+    return (0, modelCatalogManifest_1.writeCustomModelCatalog)(resolvedDir, models, identities);
+}
 function object(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         throw new Error('Expected an object');
@@ -105,8 +122,12 @@ function normalizeModelConfig(payload) {
             model.rawUrl = model.useRawBaseUrl;
         if (model.supportsImages !== undefined && model.supportsVision === undefined)
             model.supportsVision = model.supportsImages;
-        if (typeof model.fallbackModel === 'string' && !model.fallbackModels)
-            model.fallbackModels = [model.fallbackModel];
+        if (typeof model.fallbackModel === 'string') {
+            const fallback = model.fallbackModel.trim();
+            if (fallback && !model.fallbackModels)
+                model.fallbackModels = [fallback];
+        }
+        delete model.fallbackModel;
         delete model.extraHeaders;
         delete model.useRawBaseUrl;
         delete model.supportsImages;
@@ -137,7 +158,7 @@ function writeJsonAtomic(filename, value) {
     }
 }
 function isMaskedSecret(value) {
-    return typeof value === 'string' && (value === '********' || value.startsWith('***') || value.includes('...'));
+    return typeof value === 'string' && (value === '********' || /^\*{3,}$/.test(value));
 }
 function decodeSecret(value, codec) {
     if (!value || value === 'none')
@@ -164,12 +185,41 @@ function redactModel(model) {
     }
     return result;
 }
-/** All writes are synchronous atomic read/modify/write operations, including bulk imports. */
+/** All writes are atomic read/modify/write operations serialized per store path. */
 class ModelStore {
     constructor(filename, codec, pendingAccount) {
         this.filename = filename;
         this.codec = codec;
         this.pendingAccount = pendingAccount;
+    }
+    lockKey() {
+        return path.resolve(this.filename);
+    }
+    withWriteLock(operation) {
+        const key = this.lockKey();
+        if (ModelStore.activeWrites.has(key)) {
+            throw new Error('Concurrent model store write is already in progress');
+        }
+        ModelStore.activeWrites.add(key);
+        try {
+            return operation();
+        }
+        finally {
+            ModelStore.activeWrites.delete(key);
+        }
+    }
+    runSerialized(task) {
+        const key = this.lockKey();
+        const previous = ModelStore.writeQueues.get(key) ?? Promise.resolve();
+        const run = previous.catch(() => undefined).then(() => task());
+        const tail = run.then(() => undefined, () => undefined);
+        ModelStore.writeQueues.set(key, tail);
+        void tail.finally(() => {
+            if (ModelStore.writeQueues.get(key) === tail) {
+                ModelStore.writeQueues.delete(key);
+            }
+        });
+        return run;
     }
     read() {
         return readModelConfig(this.filename);
@@ -199,8 +249,16 @@ class ModelStore {
             throw new Error(valid.error);
         if (Array.isArray(model.nativeRoles) && model.nativeRoles.length === 0)
             delete model.nativeRoles;
-        if (existing &&
-            (model.provider !== existing.provider || new URL(model.apiUrl).origin !== new URL(existing.apiUrl).origin)) {
+        let originChanged = false;
+        if (existing) {
+            try {
+                originChanged = new URL(model.apiUrl).origin !== new URL(existing.apiUrl).origin;
+            }
+            catch {
+                originChanged = true;
+            }
+        }
+        if (existing && (model.provider !== existing.provider || originChanged)) {
             if ((existing.apiKey && existing.apiKey !== 'none' && (!model.apiKey || isMaskedSecret(model.apiKey))) ||
                 Object.values(model.customHeaders || {}).some(isMaskedSecret)) {
                 throw new Error('Enter fresh credentials when changing the provider or server address');
@@ -273,80 +331,122 @@ class ModelStore {
         }
         return model;
     }
-    save(input) {
-        const models = this.read();
-        const target = input.name?.startsWith('models/') ? input.name : `models/${input.name}`;
-        const sourceName = input.originalName || input.copyFrom || target;
-        const existing = models.find((model) => model.name === sourceName);
-        if ((input.originalName || input.copyFrom) && !existing)
-            throw new Error('Original model no longer exists');
-        if ((input.originalName || input.copyFrom) && sourceName !== target && models.some((m) => m.name === target)) {
-            throw new Error('A model with that name already exists');
-        }
-        const prepared = this.prepare({ ...input, name: target }, existing);
-        const replaceName = input.copyFrom ? target : sourceName;
-        const index = models.findIndex((model) => model.name === replaceName);
-        if (index < 0)
-            models.push(prepared);
-        else
-            models[index] = prepared;
-        if (input.originalName && sourceName !== target) {
-            for (const model of models) {
-                if (Array.isArray(model.fallbackModels))
-                    model.fallbackModels = model.fallbackModels.map((name) => (name === sourceName ? target : name));
+    syncCatalog(models) {
+        const dir = path.dirname(this.filename);
+        const unique = [];
+        const seen = new Set();
+        for (const model of models) {
+            if (typeof model?.name === 'string' && model.name && !seen.has(model.name)) {
+                seen.add(model.name);
+                unique.push(model);
             }
         }
-        writeJsonAtomic(this.filename, { models });
-    }
-    delete(name) {
-        const models = this.read().filter((model) => model.name !== name);
-        for (const model of models) {
-            if (Array.isArray(model.fallbackModels))
-                model.fallbackModels = model.fallbackModels.filter((item) => item !== name);
+        try {
+            let identities;
+            try {
+                identities = (0, modelIdentity_1.allocateModelIdentities)(dir, unique);
+            }
+            catch {
+                identities = (0, modelIdentity_1.readModelIdentitiesSnapshot)(dir, unique);
+            }
+            (0, modelCatalogManifest_1.writeCustomModelCatalog)(dir, unique, identities);
         }
-        writeJsonAtomic(this.filename, { models });
-    }
-    setReasoningEffort(target, effort) {
-        if (!target || typeof target.name !== 'string')
-            throw new Error('Invalid model target');
-        const models = this.read();
-        const index = models.findIndex((model) => model.name === target.name);
-        const model = models[index];
-        if (!model ||
-            model.enabled === false ||
-            model.supportsThinking === false ||
-            model.provider !== target.provider ||
-            model.apiUrl !== target.apiUrl ||
-            model.externalModelName !== target.externalModelName ||
-            model.apiFormat !== target.apiFormat ||
-            (model.apiFormat || (0, providers_1.resolveApiFormat)(model.provider)) !== 'openai') {
-            throw new Error('The selected model changed or is unavailable');
+        catch {
+            // Manifest sync is best-effort and must never fail model persistence.
         }
-        const updated = { ...model, reasoningEffort: effort };
-        const result = (0, schemaValidator_1.validateCustomModel)(updated);
-        if (!result.valid)
-            throw new Error(result.error);
-        models[index] = updated;
-        writeJsonAtomic(this.filename, { models });
     }
-    import(payload) {
-        const incoming = normalizeModelConfig(payload);
-        const models = this.read();
-        const seen = new Set();
-        for (const item of incoming) {
-            const name = item.name?.startsWith('models/') ? item.name : `models/${item.name || ''}`;
-            if (seen.has(name))
-                throw new Error(`Duplicate model in import: ${name}`);
-            seen.add(name);
-            const index = models.findIndex((m) => m.name === name);
-            const prepared = this.prepare({ ...item, name }, models[index]);
+    save(input) {
+        this.withWriteLock(() => {
+            const models = this.read();
+            const target = input.name?.startsWith('models/') ? input.name : `models/${input.name}`;
+            const sourceName = input.originalName || input.copyFrom || target;
+            const existing = models.find((model) => model.name === sourceName);
+            if ((input.originalName || input.copyFrom) && !existing)
+                throw new Error('Original model no longer exists');
+            if ((input.originalName || input.copyFrom) && sourceName !== target && models.some((m) => m.name === target)) {
+                throw new Error('A model with that name already exists');
+            }
+            const prepared = this.prepare({ ...input, name: target }, existing);
+            const replaceName = input.copyFrom ? target : sourceName;
+            const index = models.findIndex((model) => model.name === replaceName);
             if (index < 0)
                 models.push(prepared);
             else
                 models[index] = prepared;
-        }
-        writeJsonAtomic(this.filename, { models });
-        return incoming.length;
+            if (input.originalName && sourceName !== target) {
+                for (const model of models) {
+                    if (Array.isArray(model.fallbackModels))
+                        model.fallbackModels = model.fallbackModels.map((name) => (name === sourceName ? target : name));
+                }
+            }
+            writeJsonAtomic(this.filename, { models });
+            this.syncCatalog(models);
+        });
+    }
+    delete(name) {
+        this.withWriteLock(() => {
+            const models = this.read().filter((model) => model.name !== name);
+            for (const model of models) {
+                if (Array.isArray(model.fallbackModels))
+                    model.fallbackModels = model.fallbackModels.filter((item) => item !== name);
+            }
+            writeJsonAtomic(this.filename, { models });
+            this.syncCatalog(models);
+        });
+    }
+    setReasoningEffort(target, effort) {
+        if (!target || typeof target.name !== 'string')
+            throw new Error('Invalid model target');
+        this.withWriteLock(() => {
+            const models = this.read();
+            const index = models.findIndex((model) => model.name === target.name);
+            const model = models[index];
+            const format = model ? (0, providers_1.resolveApiFormat)(model.provider, model.apiFormat) : undefined;
+            const supportedFormat = format === 'openai' || format === 'anthropic' || format === 'google';
+            if (!model ||
+                model.enabled === false ||
+                model.supportsThinking === false ||
+                model.provider !== target.provider ||
+                model.apiUrl !== target.apiUrl ||
+                model.externalModelName !== target.externalModelName ||
+                (model.apiFormat ?? undefined) !== (target.apiFormat ?? undefined) ||
+                !supportedFormat) {
+                throw new Error('The selected model changed or is unavailable');
+            }
+            const updated = { ...model };
+            if (effort === undefined)
+                delete updated.reasoningEffort;
+            else
+                updated.reasoningEffort = effort;
+            const result = (0, schemaValidator_1.validateCustomModel)(updated);
+            if (!result.valid)
+                throw new Error(result.error);
+            models[index] = updated;
+            writeJsonAtomic(this.filename, { models });
+            this.syncCatalog(models);
+        });
+    }
+    import(payload) {
+        return this.withWriteLock(() => {
+            const incoming = normalizeModelConfig(payload);
+            const models = this.read();
+            const seen = new Set();
+            for (const item of incoming) {
+                const name = item.name?.startsWith('models/') ? item.name : `models/${item.name || ''}`;
+                if (seen.has(name))
+                    throw new Error(`Duplicate model in import: ${name}`);
+                seen.add(name);
+                const index = models.findIndex((m) => m.name === name);
+                const prepared = this.prepare({ ...item, name }, models[index]);
+                if (index < 0)
+                    models.push(prepared);
+                else
+                    models[index] = prepared;
+            }
+            writeJsonAtomic(this.filename, { models });
+            this.syncCatalog(models);
+            return incoming.length;
+        });
     }
     export() {
         return {
@@ -373,4 +473,6 @@ class ModelStore {
     }
 }
 exports.ModelStore = ModelStore;
+ModelStore.activeWrites = new Set();
+ModelStore.writeQueues = new Map();
 //# sourceMappingURL=modelStore.js.map

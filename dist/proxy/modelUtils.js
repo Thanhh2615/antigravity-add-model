@@ -8,6 +8,8 @@ exports.NATIVE_DEFAULT_CHECKPOINT_THRESHOLD = exports.COMPACTION_TOKEN_RESERVE =
 exports.nativeCheckpointConfig = nativeCheckpointConfig;
 exports.nativeModelExperiments = nativeModelExperiments;
 exports.nativeCatalogCapabilities = nativeCatalogCapabilities;
+exports.hasActiveReasoningEffort = hasActiveReasoningEffort;
+exports.hasExplicitThinkingConfig = hasExplicitThinkingConfig;
 exports.detectModelCapabilities = detectModelCapabilities;
 exports.detectModelCapabilitiesByName = detectModelCapabilitiesByName;
 /** Extra room for the native checkpoint prompt and a final tool result. */
@@ -71,15 +73,27 @@ function nativeCatalogCapabilities(model) {
     };
 }
 // ─── Detection ────────────────────────────────────────────────────────────
-const THINKING_PATTERN = /thinking|reasoning|reasoner|o1|o3|r1|opus-4|sonnet-4|claude-4|3-7|4-7|3\.7|4\.7/i;
+const THINKING_PATTERN = /thinking|reasoning|reasoner|(?:^|[^a-z0-9])(?:o1|o3|o4|r1|gpt-[5-9]|codex|gemini-(?:2\.5|[34])|qwen[-_]?3(?![.\d]))(?=$|[^a-z0-9])|opus-[45]|sonnet-[45]|claude-[45]|3-7|4-7|3\.7|4\.7/i;
 const DEEPSEEK_PATTERN = /deepseek/i;
 const CLAUDE_PATTERN = /claude|opus|sonnet/i;
-const CLAUDE_THINKING_PATTERN = /opus-4|sonnet-4|claude-4|claude-3-5|claude-3-7/i;
-const THINKING_MODEL_PATTERN = /opus-4|sonnet-4|claude-4/i;
+const CLAUDE_THINKING_PATTERN = /opus-[45]|sonnet-[45]|claude-[45]|claude-3-5|claude-3-7/i;
+const THINKING_MODEL_PATTERN = /opus-[45]|sonnet-[45]|claude-[45]/i;
 const IMAGE_SUPPORT_PATTERN = /gpt-4o|gpt-4-turbo|claude|gemini|vision|llava|qwenvl|pixtral|yi-vision|cogvlm|kimi|moonshot/i;
 // Positive family matches avoid excluding vision models just because their name
 // also contains a provider's text-only model family (for example DeepSeek-VL2).
 const DEEPSEEK_IMAGE_PATTERN = /(?:^|[\s/])(?:deepseek[-_ ]?vl2?|janus(?:[-_ ]?pro)?|deepseek-flash|deepseek-v4\.1-flash)(?=$|[-_:/\s])/i;
+function hasActiveReasoningEffort(value) {
+    return typeof value === 'string' && value.trim() !== '' && value.trim() !== 'none';
+}
+function hasExplicitThinkingConfig(m) {
+    if (typeof m.thinkingBudget === 'number' && Number.isFinite(m.thinkingBudget) && m.thinkingBudget > 0) {
+        return true;
+    }
+    if (hasActiveReasoningEffort(m.reasoningEffort) || hasActiveReasoningEffort(m.defaultReasoningEffort)) {
+        return true;
+    }
+    return Array.isArray(m.supportedReasoningEfforts) && m.supportedReasoningEfforts.some(hasActiveReasoningEffort);
+}
 /**
  * Detects model capabilities from a custom model config object.
  */
@@ -88,7 +102,8 @@ function detectModelCapabilities(m, includeDisplayName = true) {
     const extLower = (m.externalModelName || '').toLowerCase();
     const displayLower = includeDisplayName ? (m.displayName || '').toLowerCase() : '';
     const isThinking = m.supportsThinking ??
-        (m.provider === 'anthropic' ||
+        (hasExplicitThinkingConfig(m) ||
+            m.provider === 'anthropic' ||
             m.provider === 'openai' ||
             m.provider === 'openrouter' ||
             THINKING_PATTERN.test(nameLower) ||
@@ -106,6 +121,7 @@ function detectModelCapabilities(m, includeDisplayName = true) {
     const supportsImages = m.supportsVision ??
         (m.provider === 'anthropic' ||
             m.provider === 'google' ||
+            m.provider === 'google-cloudcode' ||
             IMAGE_SUPPORT_PATTERN.test(allNames) ||
             DEEPSEEK_IMAGE_PATTERN.test(allNames));
     return { isThinking, isDeepSeek, isClaude, maxTokens, maxOutputTokens, supportsImages };

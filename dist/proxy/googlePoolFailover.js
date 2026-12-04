@@ -252,6 +252,8 @@ async function attemptGooglePoolFailover(req, res, reqBody, errorRes, errorBody,
                             const chunks = [];
                             let size = 0;
                             upstream.on('data', (chunk) => {
+                                if (settled)
+                                    return;
                                 size += chunk.length;
                                 if (size > ERROR_LIMIT)
                                     fail();
@@ -259,6 +261,8 @@ async function attemptGooglePoolFailover(req, res, reqBody, errorRes, errorBody,
                                     chunks.push(chunk);
                             });
                             upstream.once('end', () => {
+                                if (settled || unavailable())
+                                    return;
                                 const text = Buffer.concat(chunks).toString('utf8');
                                 const limited = isGoogleQuotaFailure(status, text);
                                 const limit = limited ? (0, googlePoolPolicy_1.classifyGoogleRateLimit)(text, upstream.headers['retry-after']) : undefined;
@@ -274,7 +278,20 @@ async function attemptGooglePoolFailover(req, res, reqBody, errorRes, errorBody,
                         }
                         const success = () => finish(true, { status, latencyMs: Date.now() - started });
                         if (nativeSubagent) {
-                            void (0, nativeSubagentResponse_1.forwardNativeGeneration)(upstream, res, nativeSubagent, target.pathname.includes('streamGenerateContent') || target.searchParams.get('alt') === 'sse').then(success, fail);
+                            void (async () => {
+                                try {
+                                    const forwarded = await (0, nativeSubagentResponse_1.forwardNativeGeneration)(upstream, res, nativeSubagent, target.pathname.includes('streamGenerateContent') || target.searchParams.get('alt') === 'sse');
+                                    if (forwarded === false) {
+                                        finish(true, { status: 502, cancelled: !!unavailable() });
+                                    }
+                                    else {
+                                        success();
+                                    }
+                                }
+                                catch {
+                                    fail();
+                                }
+                            })();
                         }
                         else {
                             upstream.once('end', success);

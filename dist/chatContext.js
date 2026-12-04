@@ -42,13 +42,33 @@ exports.getContextInformation = getContextInformation;
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const readline = __importStar(require("node:readline"));
+const diagnostics = __importStar(require("./diagnostics"));
+const modelCatalog_1 = require("./proxy/modelCatalog");
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MEASURED_USAGE_MAX_AGE_MS = 30 * 60000;
 const transcriptCache = new Map();
 const pendingTranscripts = new Map();
 const validLimit = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const label = (value) => typeof value === 'string' ? value.trim().replace(/[▾▲▼◂▸◀▶]/g, '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
 const modelKey = (value) => label(value).replace(/^models\//, '').replace(/[^a-z0-9]/g, '');
+function matchesDisambiguatedLabel(model, base, slug, models) {
+    const baseMatches = [model.displayName, model.externalModelName, model.name?.replace(/^models\//, '')].some((value) => value && label(value) === base);
+    if (!baseMatches)
+        return false;
+    const candidateSlugs = [
+        model.name,
+        model.name?.replace(/^models\//, ''),
+        model.externalModelName,
+        ...(model.name
+            ? [
+                (0, modelCatalog_1.localModelSlug)({ name: model.name, externalModelName: model.externalModelName, displayName: model.displayName }),
+                (0, modelCatalog_1.catalogModelSlug)({ name: model.name, externalModelName: model.externalModelName, displayName: model.displayName }, models),
+            ]
+            : []),
+    ];
+    return candidateSlugs.some((candidate) => candidate && label(candidate) === slug);
+}
 /** Never let an earlier prefix match shadow an exact model or effort variant. */
 function findContextModel(name, models) {
     const nameLabel = label(name);
@@ -60,6 +80,18 @@ function findContextModel(name, models) {
             return matches[0];
         if (matches.length > 1)
             return undefined;
+    }
+    const disambiguated = nameLabel.match(/^(.+?)\s+\(([^()]+)\)$/);
+    if (disambiguated) {
+        const base = disambiguated[1].trim();
+        const slug = disambiguated[2].trim().replace(/\s+#\d+$/, '').trim();
+        if (base && slug) {
+            const matches = models.filter((model) => matchesDisambiguatedLabel(model, base, slug, models));
+            if (matches.length === 1)
+                return matches[0];
+            if (matches.length > 1)
+                return undefined;
+        }
     }
     const key = modelKey(name);
     const matches = models.filter((model) => [model.displayName, model.name, model.externalModelName].some((value) => value && modelKey(value) === key));
@@ -90,26 +122,28 @@ function findConversationIdByTitle(title, dataDirectory) {
         return undefined;
     }
 }
-async function getChatContextUsage(conversationId, dataDirectory) {
+async function readChatContextUsage(conversationId, dataDirectory) {
     const id = typeof conversationId === 'string' && UUID.test(conversationId) ? conversationId : '';
     const unavailable = { conversationId: id, source: 'unavailable' };
     if (!id)
-        return unavailable;
+        return { result: unavailable };
     const filename = path.join(dataDirectory, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
     try {
         const stat = await fs.promises.stat(filename);
         // Do not show a truncated tail as the whole context. Large/unsupported files are explicitly unavailable.
         if (!stat.isFile() || stat.size > MAX_TRANSCRIPT_BYTES)
-            return unavailable;
+            return { result: unavailable, mtimeMs: stat.mtimeMs };
         const stamp = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
         const cached = transcriptCache.get(filename);
         if (cached?.stamp === stamp)
-            return { ...cached.result };
+            return { result: { ...cached.result }, mtimeMs: cached.mtimeMs };
         const pending = pendingTranscripts.get(filename);
-        if (pending)
-            return { ...await pending };
+        if (pending) {
+            const resolved = await pending;
+            return { result: { ...resolved.result }, mtimeMs: resolved.mtimeMs };
+        }
         const read = async () => {
-            let characters = 0;
+            let bytes = 0;
             let entries = 0;
             let malformed = false;
             const input = fs.createReadStream(filename, { encoding: 'utf8' });
@@ -128,13 +162,13 @@ async function getChatContextUsage(conversationId, dataDirectory) {
                         // The native structured CHECKPOINT starts a new visible context.
                         // Quoted "resuming" text in user messages is never a checkpoint.
                         if (entry.type === 'CHECKPOINT' && entry.source === 'SYSTEM')
-                            characters = 0;
+                            bytes = 0;
                         if (typeof entry.content === 'string')
-                            characters += entry.content.length;
+                            bytes += Buffer.byteLength(entry.content, 'utf8');
                         if (typeof entry.thinking === 'string')
-                            characters += entry.thinking.length;
+                            bytes += Buffer.byteLength(entry.thinking, 'utf8');
                         if (Array.isArray(entry.tool_calls))
-                            characters += JSON.stringify(entry.tool_calls).length;
+                            bytes += Buffer.byteLength(JSON.stringify(entry.tool_calls), 'utf8');
                         entries++;
                     }
                     catch {
@@ -148,26 +182,31 @@ async function getChatContextUsage(conversationId, dataDirectory) {
             }
             const after = await fs.promises.stat(filename);
             // A concurrent append or partial JSON line must not cache a falsely small count.
-            if (malformed || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || !entries)
-                return unavailable;
-            const result = { conversationId: id, source: 'estimated', currentTokens: Math.ceil(characters / 4) };
+            if (malformed || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || !entries) {
+                return { result: unavailable, mtimeMs: after.mtimeMs };
+            }
+            const result = { conversationId: id, source: 'estimated', currentTokens: Math.ceil(bytes / 3) };
             if (transcriptCache.size >= 100)
                 transcriptCache.delete(transcriptCache.keys().next().value);
-            transcriptCache.set(filename, { stamp, result });
-            return { ...result };
+            transcriptCache.set(filename, { stamp, mtimeMs: after.mtimeMs, result });
+            return { result: { ...result }, mtimeMs: after.mtimeMs };
         };
         const promise = read();
         pendingTranscripts.set(filename, promise);
         try {
-            return await promise;
+            const resolved = await promise;
+            return { result: { ...resolved.result }, mtimeMs: resolved.mtimeMs };
         }
         finally {
             pendingTranscripts.delete(filename);
         }
     }
     catch {
-        return unavailable;
+        return { result: unavailable };
     }
+}
+async function getChatContextUsage(conversationId, dataDirectory) {
+    return (await readChatContextUsage(conversationId, dataDirectory)).result;
 }
 let catalog;
 let catalogExpires = 0;
@@ -241,12 +280,50 @@ async function discoverContextLimit(modelName, provider) {
     }
     return limits.size === 1 ? [...limits][0] : undefined;
 }
+function matchesMeasuredModel(measuredModel, requestedName, configured, models) {
+    if (!measuredModel)
+        return false;
+    if (configured) {
+        if (configured.name === measuredModel || label(configured.name) === label(measuredModel))
+            return true;
+        return findContextModel(measuredModel, models) === configured;
+    }
+    return Boolean(requestedName &&
+        (label(requestedName) === label(measuredModel) || modelKey(requestedName) === modelKey(measuredModel)));
+}
 async function getContextInformation(payload, dataDirectory, models) {
     const request = payload && typeof payload === 'object' ? payload : {};
-    const id = request.conversationId || findConversationIdByTitle(request.title, dataDirectory);
-    const result = await getChatContextUsage(id, dataDirectory);
+    const explicitId = typeof request.conversationId === 'string' && UUID.test(request.conversationId.trim())
+        ? request.conversationId.trim()
+        : undefined;
+    const id = explicitId || findConversationIdByTitle(request.title, dataDirectory);
+    const { result, mtimeMs } = await readChatContextUsage(id, dataDirectory);
     const name = typeof request.modelName === 'string' && request.modelName.length <= 512 ? request.modelName : '';
     const configured = findContextModel(name, models);
+    if (id) {
+        const measured = diagnostics.latestMeasuredUsageForConversation?.(id);
+        if (measured &&
+            typeof measured.inputTokens === 'number' &&
+            Number.isSafeInteger(measured.inputTokens) &&
+            measured.inputTokens >= 0 &&
+            typeof measured.timestamp === 'number' &&
+            Date.now() - measured.timestamp <= MEASURED_USAGE_MAX_AGE_MS &&
+            (!mtimeMs || mtimeMs <= measured.timestamp + (measured.latencyMs ?? 120000) + 15000) &&
+            matchesMeasuredModel(measured.model, name, configured, models)) {
+            result.source = 'measured';
+            result.currentTokens = measured.inputTokens;
+            result.inputTokens = measured.inputTokens;
+            if (typeof measured.outputTokens === 'number' && Number.isSafeInteger(measured.outputTokens) && measured.outputTokens >= 0) {
+                result.outputTokens = measured.outputTokens;
+            }
+            if (typeof measured.cachedTokens === 'number' && Number.isSafeInteger(measured.cachedTokens) && measured.cachedTokens >= 0) {
+                result.cachedTokens = measured.cachedTokens;
+            }
+            if (typeof measured.thoughtTokens === 'number' && Number.isSafeInteger(measured.thoughtTokens) && measured.thoughtTokens >= 0) {
+                result.thoughtTokens = measured.thoughtTokens;
+            }
+        }
+    }
     if (validLimit(configured?.contextWindow)) {
         result.maxTokens = configured.contextWindow;
         result.limitSource = 'configured';

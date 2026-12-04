@@ -11,8 +11,19 @@ export interface ModelIdentity {
     placeholderId?: string;
     placeholderValue?: number;
 }
+export declare function getIdentityMemoStats(): {
+    hits: number;
+    misses: number;
+};
+/**
+ * Read persisted native identities without acquiring locks or writing files.
+ * Returns catalogId-only entries when custom_model_identities.json does not exist or cannot be read.
+ */
+export declare function readModelIdentitiesSnapshot(dataDirectory: string, models: IdentityModel[]): ModelIdentity[];
 export declare function legacyPlaceholderId(model: IdentityModel): string;
 export declare function placeholderIndex(value: unknown): number | undefined;
+/** Check whether a raw placeholder selector was allocated to a custom model (even if disabled/removed). */
+export declare function isOwnedCustomPlaceholder(dataDirectory: string, selector: unknown): boolean;
 /**
  * Persist enum ownership independently of model ordering, display labels and secrets.
  * Removed models retain their assignment so cached IDE selections never select a different model.

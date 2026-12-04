@@ -1,5 +1,6 @@
 import { ImageSource } from './images';
 import { ToolSchemas } from './utils';
+import { type GeminiUsageMetadata } from '../usageMetadata';
 interface GeminiTool {
     functionDeclarations?: GeminiFunctionDeclaration[];
 }
@@ -17,6 +18,9 @@ interface AnthropicTool {
     name: string;
     description: string;
     input_schema: Record<string, unknown>;
+    cache_control?: {
+        type: 'ephemeral';
+    };
 }
 interface GeminiContent {
     role?: string;
@@ -25,6 +29,8 @@ interface GeminiContent {
 interface GeminiPart {
     text?: string;
     thought?: boolean;
+    thoughtSignature?: string;
+    redactedThinking?: string;
     functionCall?: GeminiFunctionCall;
     functionResponse?: GeminiFunctionResponse;
     fileData?: {
@@ -54,45 +60,99 @@ interface GeminiRequestBody {
     };
     contents?: GeminiContent[];
     tools?: GeminiTool[];
+    toolConfig?: {
+        functionCallingConfig?: {
+            mode?: string;
+            allowedFunctionNames?: string[];
+        };
+    };
     generationConfig?: {
         temperature?: number;
         maxOutputTokens?: number;
+        topP?: number;
+        topK?: number;
+        stopSequences?: string[];
+        thinkingConfig?: {
+            thinkingBudget?: number;
+            thinkingLevel?: string;
+        };
     };
 }
+type DocumentSource = {
+    type: 'base64';
+    media_type: 'application/pdf';
+    data: string;
+} | {
+    type: 'url';
+    url: string;
+};
 interface AnthropicContentBlock {
-    type: 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'image';
+    type: 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'redacted_thinking' | 'image' | 'document';
     text?: string;
     thinking?: string;
+    signature?: string;
+    data?: string;
     id?: string;
     name?: string;
     input?: Record<string, unknown>;
     tool_use_id?: string;
     content?: string | AnthropicContentBlock[];
-    source?: ImageSource;
+    is_error?: boolean;
+    source?: ImageSource | DocumentSource;
+    cache_control?: {
+        type: 'ephemeral';
+    };
+}
+interface AnthropicSystemBlock {
+    type: 'text';
+    text: string;
+    cache_control?: {
+        type: 'ephemeral';
+    };
 }
 type AnthropicMessageRole = 'user' | 'assistant';
 interface AnthropicMessage {
     role: AnthropicMessageRole;
     content: string | AnthropicContentBlock[];
 }
+type AnthropicToolChoice = {
+    type: 'auto';
+} | {
+    type: 'any';
+} | {
+    type: 'none';
+} | {
+    type: 'tool';
+    name: string;
+};
 interface AnthropicRequestBody {
     model: string;
     messages: AnthropicMessage[];
-    system?: string;
+    system?: AnthropicSystemBlock[];
     max_tokens: number;
     temperature?: number;
+    top_p?: number;
+    top_k?: number;
+    stop_sequences?: string[];
     tools?: AnthropicTool[];
+    tool_choice?: AnthropicToolChoice;
+}
+interface AnthropicUsage {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
 }
 interface AnthropicResponse {
+    model?: string;
     content?: AnthropicContentBlock[];
-    usage?: {
-        input_tokens: number;
-        output_tokens: number;
-    };
+    usage?: AnthropicUsage;
     stop_reason?: string;
     type?: string;
     message?: {
-        id: string;
+        id?: string;
+        model?: string;
+        usage?: AnthropicUsage;
     };
     index?: number;
     content_block?: AnthropicContentBlock;
@@ -100,6 +160,7 @@ interface AnthropicResponse {
         type?: string;
         text?: string;
         thinking?: string;
+        signature?: string;
         partial_json?: string;
         stop_reason?: string;
     };
@@ -107,6 +168,7 @@ interface AnthropicResponse {
 interface GeminiGenerateContentResponse {
     candidates: GeminiCandidate[];
     usageMetadata?: GeminiUsageMetadata;
+    modelVersion?: string;
 }
 interface GeminiCandidate {
     content: {
@@ -115,11 +177,8 @@ interface GeminiCandidate {
     };
     finishReason: string;
     index: number;
-}
-interface GeminiUsageMetadata {
-    promptTokenCount: number;
-    candidatesTokenCount: number;
-    totalTokenCount: number;
+    usageMetadata?: GeminiUsageMetadata;
+    modelVersion?: string;
 }
 declare function mapGeminiToolsToAnthropic(geminiTools: GeminiTool[]): AnthropicTool[];
 export declare function mapGeminiToAnthropic(geminiBody: GeminiRequestBody, modelName: string, stateKey?: string): AnthropicRequestBody;

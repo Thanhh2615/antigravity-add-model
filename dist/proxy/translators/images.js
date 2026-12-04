@@ -5,6 +5,7 @@ exports.hasImagePart = hasImagePart;
 exports.assertUserImageParts = assertUserImageParts;
 exports.omitUnsupportedToolImages = omitUnsupportedToolImages;
 exports.nestedFunctionResponseParts = nestedFunctionResponseParts;
+exports.normalizeBase64Payload = normalizeBase64Payload;
 exports.getImageSource = getImageSource;
 /** Image inputs shared by the OpenAI and Anthropic request translators. */
 const fs_1 = require("fs");
@@ -92,7 +93,8 @@ function nestedFunctionResponseParts(part) {
     return Array.isArray(nested) ? nested : [];
 }
 function imageMimeType(value) {
-    const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    const base = (typeof value === 'string' ? value.trim().toLowerCase() : '').split(';', 1)[0].trim();
+    const normalized = base === 'image/jpg' ? 'image/jpeg' : base;
     if (normalized === 'image/jpeg' ||
         normalized === 'image/png' ||
         normalized === 'image/gif' ||
@@ -101,16 +103,24 @@ function imageMimeType(value) {
     }
     throw new Error('Unsupported image format. Use JPEG, PNG, GIF, or WebP.');
 }
-function imageBase64(data) {
+/** Normalize and validate base64 data (whitespace stripped, unpadded length padded to 4). */
+function normalizeBase64Payload(data) {
     if (typeof data !== 'string')
-        throw new Error('Invalid image input: expected base64 image data.');
+        return undefined;
     const normalized = data.replace(/\s/g, '');
     if (!normalized ||
         !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized) ||
         normalized.length % 4 === 1 ||
         (normalized.includes('=') && normalized.length % 4 !== 0)) {
-        throw new Error('Invalid image input: expected base64 image data.');
+        return undefined;
     }
+    const remainder = normalized.length % 4;
+    return remainder === 2 ? `${normalized}==` : remainder === 3 ? `${normalized}=` : normalized;
+}
+function imageBase64(data) {
+    const normalized = normalizeBase64Payload(data);
+    if (!normalized)
+        throw new Error('Invalid image input: expected base64 image data.');
     return normalized;
 }
 /** Never fetch remote URLs here; the selected provider resolves them. */
@@ -123,14 +133,24 @@ function getImageSource(part) {
         return undefined;
     const file = part.fileData;
     if (isImageDataUrl(file.fileUri)) {
-        const match = /^data:(image\/[^;,]+);base64,([\s\S]*)$/i.exec(file.fileUri);
-        if (!match)
+        const comma = file.fileUri.indexOf(',');
+        const header = comma >= 0 ? file.fileUri.slice(5, comma) : '';
+        const payload = comma >= 0 ? file.fileUri.slice(comma + 1) : '';
+        const tokens = header
+            .split(';')
+            .map((token) => token.trim())
+            .filter(Boolean);
+        if (comma < 0 ||
+            tokens.length < 2 ||
+            !/^image\/[^;,]+$/i.test(tokens[0]) ||
+            !tokens.slice(1).some((token) => token.toLowerCase() === 'base64')) {
             throw new Error('Invalid image data URL. Use a base64-encoded JPEG, PNG, GIF, or WebP image.');
-        const mediaType = imageMimeType(match[1]);
+        }
+        const mediaType = imageMimeType(tokens[0]);
         if (file.mimeType && imageMimeType(file.mimeType) !== mediaType) {
             throw new Error('Invalid image input: the declared format does not match the image data URL.');
         }
-        return { type: 'base64', media_type: mediaType, data: imageBase64(match[2]) };
+        return { type: 'base64', media_type: mediaType, data: imageBase64(payload) };
     }
     const mediaType = imageMimeType(file.mimeType);
     let url;

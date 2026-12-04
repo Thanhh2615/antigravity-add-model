@@ -213,7 +213,7 @@ async function forwardNativeGeneration(upstream, downstream, routing, streamHint
     try {
         if (disconnected) {
             onClose();
-            return;
+            return false;
         }
         if (successful) {
             const transforms = decoders(upstream.headers['content-encoding']);
@@ -283,6 +283,7 @@ async function forwardNativeGeneration(upstream, downstream, routing, streamHint
             throw transportError;
         begin();
         downstream.end();
+        return true;
     }
     catch (error) {
         upstream.destroy();
@@ -309,6 +310,7 @@ async function forwardNativeGeneration(upstream, downstream, routing, streamHint
                 downstream.destroy();
             }
         }
+        return false;
     }
     finally {
         await completion;

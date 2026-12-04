@@ -13,9 +13,13 @@ export interface ChatContextRequest {
 }
 export interface ChatContextUsage {
     conversationId: string;
-    source: 'estimated' | 'unavailable';
-    /** Visible transcript only: excludes hidden prompts, tool definitions and images. */
+    source: 'measured' | 'estimated' | 'unavailable';
+    /** Visible transcript only when estimated; latest provider usage when measured. */
     currentTokens?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    thoughtTokens?: number;
     maxTokens?: number;
     limitSource?: 'configured' | 'public-catalog';
 }

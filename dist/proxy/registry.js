@@ -44,11 +44,16 @@ exports.getProviderUrl = getProviderUrl;
 const openai = __importStar(require("./translators/openai"));
 const anthropic = __importStar(require("./translators/anthropic"));
 const google = __importStar(require("./translators/google"));
+const ollama = __importStar(require("./translators/ollama"));
 const providers_1 = require("../providers");
 const artifactMetadata_1 = require("./artifactMetadata");
 function getTranslator(provider, apiFormat) {
     const format = (0, providers_1.resolveApiFormat)(provider, apiFormat);
-    return format === 'google' ? google : format === 'anthropic' ? anthropic : openai;
+    if (format === 'google')
+        return google;
+    if (format === 'anthropic')
+        return anthropic;
+    return provider === 'ollama' ? ollama : openai;
 }
 function translateRequest(provider, body, modelName, apiFormat, stateKey) {
     const format = (0, providers_1.resolveApiFormat)(provider, apiFormat);
@@ -78,7 +83,10 @@ function translateStreamChunk(provider, chunk, stateKey, apiFormat, streamKey, t
     return (0, artifactMetadata_1.normalizeArtifactCandidate)(mapped, artifactContext);
 }
 function getProviderHeaders(provider, apiKey = '', apiFormat, apiUrl = '') {
-    const headers = { 'Content-Type': 'application/json' };
+    const headers = {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip, deflate, br',
+    };
     const format = (0, providers_1.resolveApiFormat)(provider, apiFormat);
     const opencode = (0, providers_1.isOpencodeEndpoint)(apiUrl, provider);
     if (format === 'anthropic')
@@ -109,6 +117,8 @@ function supportsStreaming(_provider) {
 function getProviderUrl(baseUrl, modelName, isStream, translator) {
     if (typeof translator?.getGoogleApiUrl === 'function')
         return translator.getGoogleApiUrl(baseUrl, modelName, isStream);
+    if (typeof translator?.getOllamaApiUrl === 'function')
+        return translator.getOllamaApiUrl(baseUrl);
     const url = new URL(baseUrl);
     let pathname = url.pathname.replace(/\/+$/, '');
     const anthropicFormat = translator === anthropic;

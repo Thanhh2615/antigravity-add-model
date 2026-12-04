@@ -6,8 +6,10 @@ const customRequest_1 = require("./proxy/customRequest");
 const providers_1 = require("./providers");
 const INPUT_LIMIT = 64 * 1024;
 const BODY_LIMIT = 256 * 1024;
+const DEFAULT_BODY_TIMEOUT_MS = 10000;
 const CONCURRENT_LIMIT = 4;
 const PAGE_SIZE = 100;
+const ROUTE_MARKER_PREFIX = '[antigravity-subagent-route:';
 function boundedWorkerModel(selected) {
     const defaultOutput = selected.contextWindow
         ? Math.min(4096, Math.max(1, Math.floor(selected.contextWindow / 4)))
@@ -41,19 +43,77 @@ function boundedWorkerModel(selected) {
     }
     return model;
 }
-function respond(res, status, message) {
+function respond(res, status, message, closeConnection = false) {
     if (res.destroyed || res.writableEnded)
         return;
-    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    if (res.headersSent) {
+        res.destroy();
+        return;
+    }
+    res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        ...(closeConnection ? { Connection: 'close' } : {}),
+    });
     res.end(JSON.stringify({ error: { message } }));
 }
+function readBodyWithTimeout(req, limit, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let size = 0;
+        let settled = false;
+        const finish = (err, value) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            req.off('data', onData);
+            req.off('end', onEnd);
+            req.off('error', onError);
+            req.off('aborted', onAborted);
+            if (err)
+                reject(err);
+            else
+                resolve(value);
+        };
+        const onData = (chunk) => {
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            size += bytes.length;
+            if (size > limit) {
+                req.pause();
+                finish(Object.assign(new Error('Model delegation request exceeds 256 KiB'), { status: 413 }));
+                return;
+            }
+            chunks.push(bytes);
+        };
+        const onEnd = () => finish(undefined, Buffer.concat(chunks));
+        const onError = (error) => finish(error);
+        const onAborted = () => finish(new Error('Request aborted'));
+        const timer = setTimeout(() => {
+            req.pause();
+            finish(Object.assign(new Error('Model delegation request body timed out'), { status: 408 }));
+        }, timeoutMs);
+        timer.unref?.();
+        req.on('data', onData);
+        req.on('end', onEnd);
+        req.on('error', onError);
+        req.on('aborted', onAborted);
+    });
+}
 /** Call only after the owned service's origin and bearer checks have passed. */
-function createModelDelegation(loadModels) {
+function createModelDelegation(loadModels, options = {}) {
+    const bodyTimeoutMs = options.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS;
     let active = 0;
     return (req, res) => {
-        if (!req.url?.startsWith('/_addon/delegation/'))
+        let url;
+        try {
+            url = new URL(req.url || '/', 'http://127.0.0.1');
+        }
+        catch {
             return false;
-        const url = new URL(req.url, 'http://127.0.0.1');
+        }
+        if (!url.pathname.startsWith('/_addon/delegation/'))
+            return false;
         if (req.method === 'GET' && url.pathname === '/_addon/delegation/models') {
             const cursors = url.searchParams.getAll('cursor');
             const cursor = cursors[0] ?? '0';
@@ -79,11 +139,11 @@ function createModelDelegation(loadModels) {
             }));
             return true;
         }
-        if (req.method !== 'POST' || req.url !== '/_addon/delegation/run') {
+        if (req.method !== 'POST' || url.pathname !== '/_addon/delegation/run') {
             respond(res, 404, 'Unknown model delegation route');
             return true;
         }
-        if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+        if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
             respond(res, 415, 'Expected application/json');
             return true;
         }
@@ -93,19 +153,20 @@ function createModelDelegation(loadModels) {
         }
         active++;
         void (async () => {
-            let size = 0;
-            const chunks = [];
-            for await (const chunk of req) {
-                size += chunk.length;
-                if (size > BODY_LIMIT) {
-                    respond(res, 413, 'Model delegation request exceeds 256 KiB');
-                    return;
+            let body;
+            try {
+                body = await readBodyWithTimeout(req, BODY_LIMIT, bodyTimeoutMs);
+            }
+            catch (error) {
+                const status = error.status;
+                if (status === 408 || status === 413) {
+                    respond(res, status, error.message, true);
                 }
-                chunks.push(Buffer.from(chunk));
+                return;
             }
             let input;
             try {
-                input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                input = JSON.parse(body.toString('utf8'));
             }
             catch {
                 respond(res, 400, 'Invalid JSON');
@@ -129,7 +190,7 @@ function createModelDelegation(loadModels) {
                 return;
             }
             // Never interpret a copied native-child routing marker as this worker's model selection.
-            if ((input.prompt + context).includes('[antigravity-subagent-route:')) {
+            if (input.prompt.includes(ROUTE_MARKER_PREFIX) || context.includes(ROUTE_MARKER_PREFIX)) {
                 respond(res, 400, 'Native subagent routing markers cannot be used in MCP delegation');
                 return;
             }
@@ -167,7 +228,12 @@ function createModelDelegation(loadModels) {
             }, false, [model], false);
         })()
             .catch(() => {
-            respond(res, 500, 'Model delegation could not be completed. Check the local proxy diagnostics.');
+            if (!res.headersSent) {
+                respond(res, 500, 'Model delegation could not be completed. Check the local proxy diagnostics.');
+            }
+            else if (!res.destroyed && !res.writableEnded) {
+                res.destroy();
+            }
         })
             .finally(() => {
             active--;

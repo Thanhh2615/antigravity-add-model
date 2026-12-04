@@ -35,6 +35,8 @@ export declare function omitUnsupportedToolImages<T extends {
 export declare function nestedFunctionResponseParts(part: {
     functionResponse?: GeminiNestedFunctionResponse;
 }): GeminiImagePart[];
+/** Normalize and validate base64 data (whitespace stripped, unpadded length padded to 4). */
+export declare function normalizeBase64Payload(data: unknown): string | undefined;
 /** Never fetch remote URLs here; the selected provider resolves them. */
 export declare function getImageSource(part: GeminiImagePart): ImageSource | undefined;
 //# sourceMappingURL=images.d.ts.map

@@ -37,28 +37,26 @@ Object.defineProperty(exports, "mapOpenAIChunkToGemini", { enumerable: true, get
  * If localhost has no port, defaults to Ollama's standard port 11434.
  */
 function getOllamaApiUrl(baseUrl) {
-    let url = baseUrl;
-    // If it already has a specific API path, don't touch it
-    if (url.includes('/api/')) {
-        return url;
+    const parsed = new URL(baseUrl);
+    // If it already has a specific native Ollama API path, don't touch it
+    if (/\/api\//.test(parsed.pathname)) {
+        return parsed.toString();
     }
-    // Clean trailing slash
-    url = url.replace(/\/$/, '');
-    // If no port on localhost, use default Ollama port
-    if (url.match(/^https?:\/\/localhost$/)) {
-        url = 'http://localhost:11434';
+    // Strip multiple trailing slashes cleanly without corrupting query params
+    let pathname = parsed.pathname.replace(/\/+$/, '');
+    // Default to Ollama's standard port 11434 only for plain HTTP localhost without an explicit port
+    if (parsed.protocol === 'http:' && parsed.hostname === 'localhost' && !parsed.port) {
+        parsed.port = '11434';
         electron_log_1.default.info('[OllamaTranslator] Added default Ollama port 11434');
     }
-    // If URL ends with /v1, append /chat/completions
-    if (url.endsWith('/v1')) {
-        url += '/chat/completions';
-        return url;
+    if (pathname.endsWith('/v1')) {
+        pathname += '/chat/completions';
     }
-    // If URL doesn't have a chat completions path, add full /v1/chat/completions
-    if (!url.includes('/chat/completions') && !url.includes('/completions')) {
-        url += '/v1/chat/completions';
+    else if (!/\/(?:chat\/completions|completions)$/.test(pathname)) {
+        pathname += '/v1/chat/completions';
     }
-    return url;
+    parsed.pathname = pathname;
+    return parsed.toString();
 }
 /**
  * Translate raw Ollama errors into user-friendly messages.

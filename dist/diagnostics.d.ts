@@ -9,15 +9,24 @@ export interface DiagnosticRequest {
     outcome: DiagnosticOutcome;
     status?: number;
     latencyMs: number;
+    headerLatencyMs?: number;
+    conversationId?: string;
     inputTokens?: number;
     outputTokens?: number;
     cachedTokens?: number;
+    thoughtTokens?: number;
 }
+export type DiagnosticsEntry = DiagnosticRequest;
+export declare function recordRequest(input: Omit<DiagnosticRequest, 'id' | 'timestamp'> & {
+    id?: string;
+    timestamp?: number;
+}): DiagnosticRequest;
 export declare function beginDiagnosticRequest(input: {
     model: string;
     provider: string;
     stream: boolean;
     kind?: 'request' | 'generation-test';
+    conversationId?: string;
 }): {
     /** Usage belongs to the final attempted provider/model, not a sum of retry billing. */
     resetUsage(): void;
@@ -27,8 +36,18 @@ export declare function beginDiagnosticRequest(input: {
         status?: number;
         model?: string;
         provider?: string;
+        headerLatencyMs?: number;
+        conversationId?: string;
     }): void;
 };
+export declare function latestMeasuredUsageForConversation(conversationId: string): {
+    inputTokens: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    thoughtTokens?: number;
+    model: string;
+    timestamp: number;
+} | undefined;
 export declare function getDiagnostics(): {
     success: boolean;
     startedAt: number;
@@ -43,9 +62,11 @@ export declare function getDiagnostics(): {
         measuredInputRequests: number;
         measuredOutputRequests: number;
         measuredCachedRequests: number;
+        measuredThoughtRequests: number;
         inputTokens: number;
         outputTokens: number;
         cachedTokens: number;
+        thoughtTokens: number;
     };
     recentModels: string[];
     requests: {
@@ -58,9 +79,12 @@ export declare function getDiagnostics(): {
         outcome: DiagnosticOutcome;
         status?: number;
         latencyMs: number;
+        headerLatencyMs?: number;
+        conversationId?: string;
         inputTokens?: number;
         outputTokens?: number;
         cachedTokens?: number;
+        thoughtTokens?: number;
     }[];
 };
 export declare function getRecentModelNames(): string[];

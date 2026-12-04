@@ -37,6 +37,7 @@ exports.createModelActions = createModelActions;
 const diagnostics_1 = require("./diagnostics");
 const path = __importStar(require("node:path"));
 const modelIdentity_1 = require("./modelIdentity");
+const modelCatalogManifest_1 = require("./modelCatalogManifest");
 const modelUtils_1 = require("./proxy/modelUtils");
 const chatContext_1 = require("./chatContext");
 function createModelActions(manager) {
@@ -57,6 +58,12 @@ function createModelActions(manager) {
             let identityError;
             try {
                 identities = (0, modelIdentity_1.allocateModelIdentities)(path.dirname(manager.store.filename), uniqueModels);
+                try {
+                    (0, modelCatalogManifest_1.writeCustomModelCatalog)(path.dirname(manager.store.filename), uniqueModels, identities);
+                }
+                catch {
+                    // Best-effort catalog manifest sync.
+                }
             }
             catch (error) {
                 // Listing/editing saved providers remains possible when the identity

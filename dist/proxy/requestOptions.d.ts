@@ -9,8 +9,14 @@ export interface GeminiBody {
         }[];
     }[];
     generationConfig?: Record<string, unknown>;
+    systemInstruction?: {
+        parts?: unknown[];
+        [key: string]: unknown;
+    };
+    tools?: unknown[];
     [key: string]: unknown;
 }
+type CompactionEffort = NonNullable<CustomModel['compactionReasoningEffort']>;
 /**
  * Append a model's configured system prompt after Antigravity's own system
  * instruction. The IDE's instruction carries tool and agent rules, so it is kept
@@ -24,10 +30,14 @@ export declare function appendModelSystemPrompt(body: GeminiBody, systemPrompt: 
  * output, and ordinary requests to summarize must retain the normal effort.
  */
 export declare function isAntigravityCompactionRequest(body: GeminiBody): boolean;
-type CompactionEffort = NonNullable<CustomModel['compactionReasoningEffort']>;
+/** Deterministic token estimator over `systemInstruction`, `tools`, `contents`, and fixed image/PDF budgets. */
+export declare function estimateRequestTokens(body: GeminiBody): number;
 /** Approximate input budget. Drop whole oldest turns, never half a tool exchange. */
 export declare function trimContext(body: GeminiBody, contextWindow?: number, maxOutputTokens?: number): GeminiBody;
-export declare function applyRequestOptions(payload: Record<string, unknown>, model: CustomModel, format: ApiFormat, stream: boolean, compactionEffort?: CompactionEffort): Record<string, unknown>;
+export interface RequestOptionFlags {
+    includeStreamUsage?: boolean;
+}
+export declare function applyRequestOptions(payload: Record<string, unknown>, model: CustomModel, format: ApiFormat, stream: boolean, compactionEffort?: CompactionEffort, options?: RequestOptionFlags): Record<string, unknown>;
 export declare function parseRetryAfter(value: string | string[] | undefined, now?: number): number;
 export {};
 //# sourceMappingURL=requestOptions.d.ts.map

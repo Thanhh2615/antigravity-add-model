@@ -8,5 +8,5 @@ export interface NativeSubagentRouting {
  * Rewrite native-model subagent calls at the same Gemini boundary as custom models.
  * Successful bodies are decoded before inspection; upstream HTTP errors remain opaque.
  */
-export declare function forwardNativeGeneration(upstream: http.IncomingMessage, downstream: http.ServerResponse, routing: NativeSubagentRouting, streamHint: boolean): Promise<void>;
+export declare function forwardNativeGeneration(upstream: http.IncomingMessage, downstream: http.ServerResponse, routing: NativeSubagentRouting, streamHint: boolean): Promise<boolean>;
 //# sourceMappingURL=nativeSubagentResponse.d.ts.map
