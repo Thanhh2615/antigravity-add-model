@@ -27,6 +27,7 @@ export const REQUIRED_BUILD_FILES = [
   'modelActions.js',
   'chatContext.js',
   'modelIdentity.js',
+  'modelCatalogManifest.js',
   'diagnostics.js',
   'generationProbe.js',
   'googleAccounts.js',
@@ -49,6 +50,7 @@ export const REQUIRED_BUILD_FILES = [
   'proxy/subagentModels.js',
   'proxy/nativeSubagentResponse.js',
   'proxy/requestOptions.js',
+  'proxy/usageMetadata.js',
   'proxy/circuitBreaker.js',
   'proxy/translators/openai.js',
   'proxy/translators/anthropic.js',
@@ -501,11 +503,61 @@ function swapTransaction(resources, staging, replacements, rename = fs.renameSyn
     throw error;
   }
 }
+async function listInstallProcesses(resources) {
+  if (process.platform !== 'win32') return [];
+  const installRoot = path.dirname(path.resolve(resources));
+  const script = [
+    '$root = [System.IO.Path]::GetFullPath($env:ANTIGRAVITY_INSTALL_ROOT)',
+    "if (-not $root.EndsWith('\\')) { $root += '\\' }",
+    '$selfPid = [int]$env:ANTIGRAVITY_SELF_PID',
+    '$procs = @(Get-CimInstance Win32_Process | Where-Object {',
+    '  $_.ExecutablePath -and $_.ProcessId -ne $selfPid -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)',
+    "} | Select-Object @{n='pid';e={[int]$_.ProcessId}}, @{n='name';e={[string]$_.Name}}, @{n='path';e={[string]$_.ExecutablePath}})",
+    'ConvertTo-Json -InputObject $procs -Compress',
+  ].join('\n');
+  try {
+    const { stdout } = await promisify(execFile)(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        env: {
+          ...process.env,
+          ANTIGRAVITY_INSTALL_ROOT: installRoot,
+          ANTIGRAVITY_SELF_PID: String(process.pid),
+        },
+        windowsHide: true,
+        timeout: 15000,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    const trimmed = stdout.trim();
+    if (!trimmed) return [];
+    const parsed = JSON.parse(trimmed);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.filter((proc) => proc && typeof proc.pid === 'number' && proc.pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
 export async function deploy(options = {}, operations = {}) {
   const info = preflight(options);
   if (options.check)
     return { action: 'check', resources: info.resources, version: info.version, binaryMode: info.plan?.mode };
   const { resources, files, state, current } = info;
+  const listProcesses = operations.listRunningProcesses || listInstallProcesses;
+  const running = (await listProcesses(resources)).filter((proc) => proc && proc.pid !== process.pid);
+  if (running.length > 0) {
+    const preview = running
+      .slice(0, 5)
+      .map((proc) => `PID ${proc.pid} (${proc.name || path.basename(proc.path || 'process')})`)
+      .join(', ');
+    const extra = running.length > 5 ? `, and ${running.length - 5} more` : '';
+    fail(
+      'APP_RUNNING',
+      `Close all Antigravity processes (including orphaned language_server.exe) before deploying or restoring: ${preview}${extra}.`,
+    );
+  }
   const home = stateHome(options);
   const meta = stateDirectory(resources, options);
   const legacyMeta = path.join(resources, LEGACY_STATE_DIR);
@@ -525,6 +577,7 @@ export async function deploy(options = {}, operations = {}) {
   let originalBackup;
   let succeeded = false;
   let nextState = null;
+  const warnings = [];
   const previousState = path.join(meta, 'previous-state.json');
   const stateCandidate = path.join(meta, 'next-state.json');
   try {
@@ -636,18 +689,49 @@ export async function deploy(options = {}, operations = {}) {
       version: info.version,
       binaryMode: info.plan?.mode,
       backup: originalBackup,
+      warnings,
     };
   } catch (error) {
     keepStaging = Boolean(error.keepStaging);
     throw error;
   } finally {
-    fs.closeSync(lockFd);
-    if (staging && !keepStaging) removeOwned(resources, staging);
-    if (!keepStaging) removeOwned(home, lock);
-    if (succeeded) tidyRestoreData(resources, home, meta, legacyMeta, nextState, previousState);
-    else if (!keepStaging) {
-      removeOwned(home, stateCandidate);
-      if (exists(meta) && fs.readdirSync(meta).length === 0) fs.rmdirSync(meta);
+    try {
+      fs.closeSync(lockFd);
+    } catch (error) {
+      if (succeeded) warnings.push(`Deploy lock ${lock} could not be closed: ${error.message}`);
+    }
+    if (staging && !keepStaging) {
+      try {
+        const removeStaging = operations.removeStaging || ((target) => removeOwned(resources, target));
+        removeStaging(staging);
+      } catch (error) {
+        if (succeeded) {
+          warnings.push(
+            `Staging directory ${staging} could not be removed (${error.code || error.message}). Close any remaining Antigravity/language_server.exe processes and delete it manually.`,
+          );
+        }
+      }
+    }
+    if (!keepStaging) {
+      try {
+        removeOwned(home, lock);
+      } catch (error) {
+        if (succeeded) warnings.push(`Deploy lock ${lock} could not be removed (${error.code || error.message}).`);
+      }
+    }
+    if (succeeded) {
+      try {
+        tidyRestoreData(resources, home, meta, legacyMeta, nextState, previousState);
+      } catch (error) {
+        warnings.push(`Could not prune old restore data: ${error.message}`);
+      }
+    } else if (!keepStaging) {
+      try {
+        removeOwned(home, stateCandidate);
+        if (exists(meta) && fs.readdirSync(meta).length === 0) fs.rmdirSync(meta);
+      } catch {
+        // Keep the primary failure visible instead of masking it during failed-run cleanup.
+      }
     }
   }
 }
@@ -709,6 +793,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       if (result.backup) console.log(`Original backup: ${result.backup}`);
       if (result.binaryMode === 'fixed')
         console.log('The recognized language-server endpoint requires local proxy port 50999.');
+      for (const warning of result.warnings || []) console.warn(`WARNING: ${warning}`);
       if (!options.check)
         console.log('Reopen Antigravity manually. Runtime behavior still needs verification in the app.');
     }

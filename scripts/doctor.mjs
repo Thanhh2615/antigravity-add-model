@@ -29,6 +29,50 @@ export function languageServerEndpointCheck(mode) {
   }
   return null;
 }
+function defaultLanguageServerLogPath() {
+  if (process.platform === 'win32') {
+    return path.join(
+      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+      'Antigravity',
+      'logs',
+      'language_server.log',
+    );
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'logs', 'language_server.log');
+  }
+  return path.join(
+    process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+    'Antigravity',
+    'logs',
+    'language_server.log',
+  );
+}
+
+function detectAicodeMendelFromLog(logPath) {
+  if (!logPath || !fs.existsSync(logPath)) return false;
+  try {
+    const stat = fs.statSync(logPath);
+    const maxBytes = 512 * 1024;
+    let text;
+    if (stat.size <= maxBytes) {
+      text = fs.readFileSync(logPath, 'utf8');
+    } else {
+      const fd = fs.openSync(logPath, 'r');
+      try {
+        const buffer = Buffer.alloc(maxBytes);
+        const bytesRead = fs.readSync(fd, buffer, 0, maxBytes, stat.size - maxBytes);
+        text = buffer.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return /UseAICodeMendel routing switch changed:\s*false\s*->\s*true|CCPA routed this account to AICode/i.test(text);
+  } catch {
+    return false;
+  }
+}
+
 export async function diagnose(options = {}) {
   const checks = [];
   const add = (name, status, message) => checks.push({ name, status, message });
@@ -36,6 +80,7 @@ export async function diagnose(options = {}) {
   const missing = REQUIRED_BUILD_FILES.filter(name => !fs.existsSync(path.join(dist, name)));
   add('build', missing.length ? 'error' : 'ok', missing.length ? `Run npm run build; missing: ${missing.join(', ')}` : 'All required addon modules are present');
   const modelsFile = options.models || path.join(os.homedir(), '.gemini', 'antigravity', 'custom_models.json');
+  let optedInRoleCount = 0;
   if (!fs.existsSync(modelsFile)) add('models', 'info', 'No custom model configuration yet');
   else {
     try {
@@ -50,11 +95,41 @@ export async function diagnose(options = {}) {
         if (!validation.valid) { invalid++; add(`model ${i + 1}`, 'error', validation.error); }
         const absent = (model.fallbackModels || []).filter(name => !names.has(name));
         if (absent.length) add(`model ${i + 1} fallback`, 'warning', `${absent.length} fallback model(s) no longer exist`);
+        if (model.enabled !== false && Array.isArray(model.nativeRoles) && model.nativeRoles.length > 0) {
+          optedInRoleCount++;
+        }
       }
       if (names.size !== models.length) add('duplicates', 'error', 'Duplicate saved model names');
       add('models', invalid ? 'error' : 'ok', `${models.length} models, ${models.filter(model => model.enabled !== false).length} enabled, ${invalid} invalid`);
     } catch { add('models', 'error', 'Cannot parse/validate the model configuration. Preserve the file and check its JSON syntax.'); }
   }
+  const lockfile = path.join(path.dirname(modelsFile), 'custom_model_identities.lock');
+  if (fs.existsSync(lockfile)) {
+    try {
+      const { pid } = JSON.parse(fs.readFileSync(lockfile, 'utf8'));
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0);
+          add('identity lock', 'warning', `Native model identity lock is held by live process ${pid} at ${lockfile}`);
+        } catch (error) {
+          if (error.code === 'ESRCH') {
+            add(
+              'identity lock',
+              'error',
+              `Stale native model identity lock remains from stopped process ${pid} at ${lockfile}. Custom models may disappear from the native picker until Antigravity and proxy processes are closed and only ${lockfile} is removed (preserve custom_model_identities.json).`,
+            );
+          } else {
+            add('identity lock', 'warning', `Native model identity lock exists for process ${pid} at ${lockfile} (${error.code || 'probe blocked'}).`);
+          }
+        }
+      } else {
+        add('identity lock', 'warning', `Native model identity lock exists without a valid PID at ${lockfile}`);
+      }
+    } catch {
+      add('identity lock', 'warning', `Native model identity lock is unreadable at ${lockfile}`);
+    }
+  }
+  let proxyHealth = null;
   for (const [service, endpoint] of [['proxy', options.proxyUrl || 'http://127.0.0.1:50999'], ['gateway', options.gatewayUrl || 'http://127.0.0.1:51000']]) {
     try {
       const url = new URL(endpoint);
@@ -63,8 +138,19 @@ export async function diagnose(options = {}) {
       const response = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: 'error' });
       const value = await response.json();
       if (!response.ok || !value || typeof value !== 'object') throw new Error('Unhealthy response');
+      if (service === 'proxy') proxyHealth = value;
       add(service, 'ok', 'Health endpoint responded');
     } catch { add(service, 'info', 'Not reachable. Start this optional service if you intend to use it.'); }
+  }
+  if (optedInRoleCount > 0) {
+    const lsLogPath = options.lsLog || (!options.models && !options.proxyUrl ? defaultLanguageServerLogPath() : null);
+    if (proxyHealth?.aicodeMendelActive === true || detectAicodeMendelFromLog(lsLogPath)) {
+      add(
+        'orchestrator roles',
+        'info',
+        `${optedInRoleCount} enabled model(s) opt into Orchestrator/Executor roles, but this Google account is routed to AICode Mendel (aicode.googleapis.com), which bypasses CCPA listExperiments and supplies orchestrator-model-roles directly from Google.`,
+      );
+    }
   }
   if (options.resources) {
     try {

@@ -170,4 +170,168 @@ describe('reactive context ring', () => {
     expect(f.ring().title).toContain('~200 tokens');
     expect(f.ring().title).not.toContain('90,000');
   });
+
+  it('yields completely when data-agy-powertools-context-ring="active" is present before startup and resumes when removed', async () => {
+    const dom = new JSDOM(`<!doctype html><html data-agy-powertools-context-ring="active"><body>${composer}</body></html>`, {
+      url: `https://app.example/c/${idA}`, runScripts: 'outside-only', pretendToBeVisual: true,
+    });
+    windows.push(dom);
+    await new Promise<void>((done) => dom.window.addEventListener('DOMContentLoaded', () => done(), { once: true }));
+    const invoke = vi.fn((channel: string) =>
+      channel === 'storage:get-custom-models'
+        ? Promise.resolve([])
+        : Promise.resolve({ conversationId: idA, source: 'estimated', currentTokens: 500 }),
+    );
+    Object.assign(dom.getInternalVMContext(), {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error(`Sandbox dependency ${name}`);
+        return { ipcRenderer: { invoke } };
+      },
+    });
+    runInContext(preload, dom.getInternalVMContext());
+    dom.window.dispatchEvent(new dom.window.Event('DOMContentLoaded'));
+    await settle();
+
+    // Must not mount ring, stamp toolbar attr, or issue any IPC while Powertools owns the ring
+    expect(dom.window.document.querySelector('[data-agy-context-ring]')).toBeNull();
+    expect(dom.window.document.querySelector('[data-agy-context-toolbar]')).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+
+    // Removing the coexistence attribute must resume cleanly and mount the ring
+    dom.window.document.documentElement.removeAttribute('data-agy-powertools-context-ring');
+    await vi.waitFor(() => {
+      expect(dom.window.document.querySelector('[data-agy-context-ring]')).toBeTruthy();
+      expect(invoke).toHaveBeenCalledWith('storage:get-chat-context-usage', expect.objectContaining({ conversationId: idA }));
+    });
+  });
+
+  it('tears down an active ring immediately when Powertools activates mid-session or mounts agy-context-ring-trigger', async () => {
+    const f = await fixture();
+    expect(f.ring()).toBeTruthy();
+    expect(f.dom.window.document.querySelector('[data-agy-context-toolbar]')).toBeTruthy();
+    const callsBefore = f.invoke.mock.calls.length;
+
+    // Activate Powertools via shared DOM attribute
+    f.dom.window.document.documentElement.setAttribute('data-agy-powertools-context-ring', 'active');
+    await vi.waitFor(() => {
+      expect(f.ring()).toBeNull();
+      expect(f.dom.window.document.querySelector('[data-agy-context-toolbar]')).toBeNull();
+    });
+
+    // Focus/DOM mutations while yielded must NOT issue any IPC calls
+    f.dom.window.dispatchEvent(new f.dom.window.Event('focus'));
+    await settle();
+    expect(f.invoke.mock.calls.length).toBe(callsBefore);
+
+    // Fallback DOM marker detection ([data-testid="agy-context-ring-trigger"]) also keeps it yielded
+    const ptRing = f.dom.window.document.createElement('button');
+    ptRing.setAttribute('data-testid', 'agy-context-ring-trigger');
+    f.dom.window.document.body.append(ptRing);
+    f.dom.window.document.documentElement.removeAttribute('data-agy-powertools-context-ring');
+    await settle();
+    expect(f.ring()).toBeNull();
+    expect(f.invoke.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('strips .agy-trigger-effort text from model-selector-trigger when requesting context usage', async () => {
+    const html =
+      '<div data-testid="agent-input-box"><textarea></textarea>' +
+      '<button data-testid="model-selector-trigger"><span>Codex 6.2 Astra<span class="opacity-70 agy-trigger-effort"> High</span></span></button></div>';
+    const f = await fixture(html);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0].payload.modelName).toBe('Codex 6.2 Astra');
+  });
+
+  it('skips refresh while document.hidden is true and catches up on visibilitychange', async () => {
+    const dom = new JSDOM(`<!doctype html><html><body>${composer}</body></html>`, {
+      url: `https://app.example/c/${idA}`, runScripts: 'outside-only', pretendToBeVisual: true,
+    });
+    windows.push(dom);
+    Object.defineProperty(dom.window.document, 'hidden', { configurable: true, get: () => hidden });
+    let hidden = true;
+    await new Promise<void>((done) => dom.window.addEventListener('DOMContentLoaded', () => done(), { once: true }));
+    const invoke = vi.fn((channel: string) =>
+      channel === 'storage:get-custom-models'
+        ? Promise.resolve([])
+        : Promise.resolve({ conversationId: idA, source: 'estimated', currentTokens: 300 }),
+    );
+    Object.assign(dom.getInternalVMContext(), {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error(`Sandbox dependency ${name}`);
+        return { ipcRenderer: { invoke } };
+      },
+    });
+    runInContext(preload, dom.getInternalVMContext());
+    dom.window.dispatchEvent(new dom.window.Event('DOMContentLoaded'));
+    await settle();
+    expect(invoke).not.toHaveBeenCalled();
+
+    hidden = false;
+    dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('storage:get-chat-context-usage', expect.objectContaining({ conversationId: idA }));
+    });
+  });
+
+  it('strips .agy-trigger-effort and native .opacity-70 effort spans from model trigger labels', async () => {
+    const customHtml = '<div data-testid="agent-input-box"><textarea></textarea>' +
+      '<button data-testid="model-selector-trigger"><span>Claude Opus 4.6<span class="opacity-70 agy-trigger-effort"> High</span></span></button></div>';
+    const f1 = await fixture(customHtml);
+    expect(f1.requests[0].payload.modelName).toBe('Claude Opus 4.6');
+
+    const nativeHtml = '<div data-testid="agent-input-box"><textarea></textarea>' +
+      '<button data-testid="model-selector-trigger"><span>Claude Sonnet 4.6</span><span class="opacity-70"> Medium</span></button></div>';
+    const f2 = await fixture(nativeHtml);
+    expect(f2.requests[0].payload.modelName).toBe('Claude Sonnet 4.6');
+  });
+
+  it('retains last valid usage during transient unavailable transcript hiccups and renders measured usage', async () => {
+    const f = await fixture();
+    f.requests[0].resolve({
+      conversationId: idA,
+      source: 'measured',
+      currentTokens: 18_500,
+      maxTokens: 200_000,
+      limitSource: 'configured',
+    });
+    await settle();
+    expect(f.ring().title).toContain('18,500');
+    expect(f.ring().title).toContain('200,000');
+    expect(f.ring().textContent).toBe('');
+
+    f.dom.window.dispatchEvent(new f.dom.window.Event('focus'));
+    await settle();
+    expect(f.requests).toHaveLength(2);
+    f.requests[1].resolve({
+      conversationId: idA,
+      source: 'unavailable',
+      maxTokens: 200_000,
+      limitSource: 'configured',
+    });
+    await settle();
+    expect(f.ring().title).toContain('18,500');
+    expect(f.ring().title).not.toContain('unavailable');
+    expect(f.ring().textContent).toBe('');
+  });
+
+  it('passes conversation title and accepts backend-resolved conversationId when DOM omits ID', async () => {
+    const titled = '<div data-testid="conversation-view" data-conversation-title="Refactor Auth">' +
+      '<div data-testid="agent-input-box"><textarea></textarea><button data-testid="model-selector-trigger">Exact model</button></div></div>';
+    const f = await fixture(titled, '/');
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0].payload).toMatchObject({ title: 'Refactor Auth', modelName: 'Exact model' });
+    expect(f.requests[0].payload.conversationId).toBeUndefined();
+    f.requests[0].resolve({
+      conversationId: idA,
+      source: 'estimated',
+      currentTokens: 2400,
+      maxTokens: 100000,
+      limitSource: 'configured',
+    });
+    await settle();
+    expect(f.ring().title).toContain('~2,400 tokens');
+    expect(f.ring().title).not.toContain('could not be identified');
+  });
 });

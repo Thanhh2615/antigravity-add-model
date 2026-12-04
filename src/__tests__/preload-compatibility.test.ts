@@ -300,4 +300,248 @@ describe('preload model-response compatibility', () => {
     expect(result.models.native).toEqual(native);
     expect(new Set(Object.values(result.models).map((entry: any) => entry.displayName)).size).toBe(3);
   });
+
+  it('injects accurate provider capabilities and strips stale content-length and content-encoding headers in fetch', async () => {
+    const original = new Response('{"models":{}}', {
+      headers: {
+        'content-type': 'application/json',
+        'content-length': '13',
+        'content-encoding': 'gzip',
+        'x-custom-header': 'keep',
+      },
+    });
+    const fixture = createFixture(original, [
+      {
+        name: 'models/claude-opus',
+        displayName: 'Claude Opus Custom',
+        provider: 'anthropic',
+        apiFormat: 'anthropic',
+        externalModelName: 'claude-opus-4-6',
+        supportsVision: true,
+        supportsThinking: true,
+      },
+      {
+        name: 'models/gpt-text',
+        displayName: 'GPT Text',
+        provider: 'openai',
+        apiFormat: 'openai',
+        externalModelName: 'gpt-4.1-mini',
+        supportsVision: false,
+        supportsThinking: false,
+      },
+    ]);
+    const response = await fixture.window.fetch(modelsUrl);
+    expect(response.headers.get('content-length')).toBeNull();
+    expect(response.headers.get('content-encoding')).toBeNull();
+    expect(response.headers.get('x-custom-header')).toBe('keep');
+    const body = await response.json();
+    expect(body.models['custom-claude-opus-4-6']).toMatchObject({
+      supportsImages: true,
+      supportsThinking: true,
+      supportsThoughtCirculation: true,
+      supportsPdf: true,
+      maxOutputTokens: 32768,
+      supportedMimeTypes: expect.objectContaining({
+        'image/png': true,
+        'application/pdf': true,
+        'text/javascript': true,
+        'text/x-typescript': true,
+        'text/x-python': true,
+        'application/x-javascript': true,
+        'application/x-typescript': true,
+        'application/x-python-code': true,
+        'application/x-ipynb+json': true,
+      }),
+    });
+    expect(body.models['custom-claude-opus-4-6']).not.toHaveProperty('supportsCumulativeContext');
+    expect(body.models['custom-claude-opus-4-6']).not.toHaveProperty('supportsMidConversationDeveloperInstructions');
+    expect(body.models['custom-gpt-4-1-mini']).toMatchObject({
+      supportsImages: false,
+      supportsThinking: false,
+      supportsThoughtCirculation: false,
+      supportsPdf: false,
+      maxOutputTokens: 16384,
+      supportedMimeTypes: expect.objectContaining({
+        'text/javascript': true,
+        'text/x-typescript': true,
+        'text/x-python': true,
+      }),
+    });
+    expect(body.models['custom-gpt-4-1-mini'].supportedMimeTypes?.['application/pdf']).toBeUndefined();
+    expect(body.models['custom-gpt-4-1-mini'].supportedMimeTypes?.['image/png']).toBeUndefined();
+  });
+
+  it('includes Google heic/heif and PDF support when non-gateway google format is injected with global Headers', async () => {
+    let onDomLoaded = () => {};
+    const original = new Response('{"models":{}}', {
+      headers: {
+        'content-type': 'application/json',
+        'content-length': '13',
+        'content-encoding': 'br',
+      },
+    });
+    const windowObj = {
+      location: { href: 'http://localhost:54321/', pathname: '/', hash: '' },
+      nativeStorage: Object.freeze({ getItems: vi.fn(), updateItems: vi.fn() }),
+      fetch: vi.fn().mockResolvedValue(original) as typeof fetch,
+      addEventListener: (name: string, callback: () => void) => {
+        if (name === 'DOMContentLoaded') onDomLoaded = callback;
+      },
+    };
+    runInNewContext(preload, {
+      exports: {},
+      require: (id: string) => {
+        if (id !== 'electron') throw new Error(`Unexpected preload dependency: ${id}`);
+        return {
+          contextBridge: { exposeInMainWorld: vi.fn() },
+          ipcRenderer: {
+            invoke: vi.fn().mockResolvedValue([
+              {
+                name: 'models/gemini-custom',
+                displayName: 'Gemini Custom',
+                provider: 'google',
+                apiFormat: 'google',
+                externalModelName: 'gemini-2.5-pro',
+              },
+            ]),
+          },
+          webFrame: {},
+        };
+      },
+      window: windowObj,
+      document: { querySelectorAll: () => [], getElementById: () => null },
+      location: windowObj.location,
+      setInterval: vi.fn(),
+      XMLHttpRequest: createFixture(original).TestXHR,
+      URL,
+      Request,
+      Response,
+      Headers,
+      console,
+    });
+    onDomLoaded();
+    const res = await windowObj.fetch(modelsUrl);
+    expect(res.headers.get('content-length')).toBeNull();
+    expect(res.headers.get('content-encoding')).toBeNull();
+    const body = await res.json();
+    expect(body.models['custom-gemini-2-5-pro']).toMatchObject({
+      supportsImages: true,
+      supportsThinking: true,
+      supportsThoughtCirculation: true,
+      supportsPdf: true,
+      supportedMimeTypes: expect.objectContaining({
+        'image/heic': true,
+        'image/heif': true,
+        'application/pdf': true,
+        'text/javascript': true,
+        'text/x-typescript': true,
+        'text/x-python': true,
+      }),
+    });
+  });
+
+  it('matches proxy 2A thinking inference, supportsThinking opt-out, provider-based supportsImages, and positive token bounds', async () => {
+    let onDomLoaded: () => void = () => {};
+    const modelsUrl = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
+    const original = new Response(JSON.stringify({ models: {}, agentModelSorts: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    const windowObj = {
+      location: { href: 'http://localhost:54321/', pathname: '/', hash: '' },
+      nativeStorage: Object.freeze({ getItems: vi.fn(), updateItems: vi.fn() }),
+      fetch: vi.fn().mockResolvedValue(original) as typeof fetch,
+      addEventListener: (name: string, callback: () => void) => {
+        if (name === 'DOMContentLoaded') onDomLoaded = callback;
+      },
+    };
+    runInNewContext(preload, {
+      exports: {},
+      require: (id: string) => {
+        if (id !== 'electron') throw new Error(`Unexpected preload dependency: ${id}`);
+        return {
+          contextBridge: { exposeInMainWorld: vi.fn() },
+          ipcRenderer: {
+            invoke: vi.fn().mockResolvedValue([
+              {
+                name: 'models/custom-explicit-effort',
+                displayName: 'Explicit Effort Worker',
+                provider: 'custom',
+                apiFormat: 'openai',
+                externalModelName: 'worker-v1',
+                reasoningEffort: 'high',
+                contextWindow: -1,
+                maxOutputTokens: -1,
+              },
+              {
+                name: 'models/custom-modern-codex',
+                displayName: 'Codex 6.2 Astra',
+                provider: 'custom',
+                apiFormat: 'openai',
+                externalModelName: 'gpt-6.2-astra',
+                contextWindow: 9_999_999_999.9,
+                maxOutputTokens: 32768.8,
+              },
+              {
+                name: 'models/custom-optout',
+                displayName: 'Opt-out Codex',
+                provider: 'custom',
+                apiFormat: 'openai',
+                externalModelName: 'gpt-6.2-mini',
+                reasoningEffort: 'high',
+                supportsThinking: false,
+              },
+              {
+                name: 'models/deepseek-anthropic-compat',
+                displayName: 'DeepSeek Compat',
+                provider: 'deepseek',
+                apiFormat: 'anthropic',
+                externalModelName: 'deepseek-chat',
+                contextWindow: true as unknown as number,
+                maxOutputTokens: 0.5,
+              },
+            ]),
+          },
+          webFrame: {},
+        };
+      },
+      window: windowObj,
+      document: { querySelectorAll: () => [], getElementById: () => null },
+      location: windowObj.location,
+      setInterval: vi.fn(),
+      XMLHttpRequest: createFixture(original).TestXHR,
+      URL,
+      Request,
+      Response,
+      Headers,
+      console,
+    });
+    onDomLoaded();
+    const res = await windowObj.fetch(modelsUrl);
+    const body = await res.json();
+
+    expect(body.models['custom-worker-v1']).toMatchObject({
+      supportsThinking: true,
+      supportsThoughtCirculation: true,
+      maxTokens: 1_048_576,
+      maxOutputTokens: 32_768,
+    });
+    expect(body.models['custom-gpt-6-2-astra']).toMatchObject({
+      supportsThinking: true,
+      supportsThoughtCirculation: true,
+      maxTokens: 2_147_483_647,
+      maxOutputTokens: 32768,
+    });
+    expect(body.models['custom-gpt-6-2-astra'].thinkingLevel).toBeUndefined();
+    expect(body.models['custom-gpt-6-2-mini']).toMatchObject({
+      supportsThinking: false,
+      supportsThoughtCirculation: false,
+    });
+    expect(body.models['custom-deepseek-chat']).toMatchObject({
+      supportsImages: false,
+      supportsThinking: false,
+      maxTokens: 1_048_576,
+      maxOutputTokens: 32_768,
+    });
+  });
 });

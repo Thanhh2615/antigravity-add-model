@@ -3,23 +3,33 @@ import { ipcRenderer } from 'electron';
 
 window.addEventListener('DOMContentLoaded', () => {
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+  const POWERTOOLS_RING_ATTR = 'data-agy-powertools-context-ring';
+  const POWERTOOLS_RING_TRIGGER_SELECTOR = '[data-testid="agy-context-ring-trigger"]';
+  const IGNORED_MUTATION_SELECTOR =
+    '[data-agy-context-ring], [data-agy-powertools-root], .pt-tip-pop, [data-markdown-root], ' +
+    '[data-testid="planner-response-text"], [contenteditable="true"], .agy-trigger-effort';
   const composerSelector = '[data-testid="agent-input-box"], .no-focus-agent-input, ' +
     '[role="combobox"][contenteditable="true"][aria-label="Message input"]';
   const triggerSelector = '[data-testid="model-selector-trigger"], button[aria-label*="Select model" i], ' +
     'button[aria-label*="Choose model" i], button[aria-label*="Switch model" i]';
   type Usage = {
     conversationId: string;
-    source: 'estimated' | 'unavailable';
+    source: 'measured' | 'estimated' | 'unavailable';
     currentTokens?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    thoughtTokens?: number;
     maxTokens?: number;
     limitSource?: 'configured' | 'public-catalog';
   };
   type ConversationProps = {
     conversationId?: unknown; cascadeId?: unknown; activeConversationId?: unknown; currentConversationId?: unknown;
-    conversation?: { id?: unknown }; cascade?: { id?: unknown };
+    conversationTitle?: unknown; cascadeTitle?: unknown;
+    conversation?: { id?: unknown; title?: unknown }; cascade?: { id?: unknown; title?: unknown };
   };
   type ConversationFiber = { memoizedProps?: ConversationProps; return?: ConversationFiber };
-  type Target = { trigger: HTMLElement; conversationId?: string; modelName: string; key: string };
+  type Target = { trigger: HTMLElement; conversationId?: string; title?: string; modelName: string; key: string };
   type State = {
     composer: HTMLElement;
     target: Target;
@@ -33,25 +43,52 @@ window.addEventListener('DOMContentLoaded', () => {
   const states = new Map<HTMLElement, State>();
   const toolbarParents = new Set<HTMLElement>();
   const style = document.createElement('style');
-  style.textContent = '[data-agy-context-toolbar]:has(> [data-agy-context-ring]){display:inline-flex!important;align-items:center;gap:2px;max-width:100%}' +
+  style.textContent = '[data-agy-context-toolbar]{display:inline-flex!important;align-items:center;gap:2px;max-width:100%}' +
     '[data-agy-context-toolbar]>[data-testid="model-selector-trigger"]{min-width:0;flex:0 1 auto}';
   document.head.append(style);
   const limits = new Map<string, { maxTokens: number; limitSource: Usage['limitSource']; expires: number }>();
   let stopped = false;
+  let yielded = false;
+  let bodyObserving = false;
   let debounce: ReturnType<typeof setTimeout> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
   let customNames: string[] = [];
   let namesAt = 0;
   let namesPending = false;
+  const isPowertoolsRingActive = (): boolean =>
+    document.documentElement?.getAttribute(POWERTOOLS_RING_ATTR) === 'active' ||
+    Boolean(document.querySelector(POWERTOOLS_RING_TRIGGER_SELECTOR));
   const visible = (element: HTMLElement) => {
     for (let current: HTMLElement | null = element; current; current = current.parentElement) {
       if (current.hidden || current.getAttribute('aria-hidden') === 'true') return false;
-      const style = window.getComputedStyle(current);
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const computed = window.getComputedStyle(current);
+      if (computed.display === 'none' || computed.visibility === 'hidden') return false;
     }
     return true;
   };
-  const text = (element: HTMLElement) => (element.textContent || '').replace(/[▾▲▼◂▸◀▶]/g, '').replace(/\s+/g, ' ').trim();
+  const cleanText = (raw: string) => raw.replace(/[▾▲▼◂▸◀▶]/g, '').replace(/\s+/g, ' ').trim();
+  const readFilteredText = (node: Node, includeOpacity70: boolean): string => {
+    let out = '';
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === 3) out += child.textContent || '';
+      else if (child.nodeType === 1) {
+        const el = child as Element;
+        if (el.classList?.contains('agy-trigger-effort') || (!includeOpacity70 && el.classList?.contains('opacity-70'))) {
+          continue;
+        }
+        out += readFilteredText(el, includeOpacity70);
+      }
+    }
+    return out;
+  };
+  const text = (element: HTMLElement) =>
+    cleanText(readFilteredText(element, false)) || cleanText(readFilteredText(element, true));
   const idFrom = (value: unknown): string | undefined => typeof value === 'string' && uuid.test(value) ? value : undefined;
+  const titleFrom = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.replace(/\s+/g, ' ').trim();
+    return trimmed && trimmed.length <= 512 ? trimmed : undefined;
+  };
   const composers = () => {
     // Native 2.23 also puts .no-focus-agent-input on the model toolbar itself.
     // A composer must contain an editor; a styling class alone is not an editor.
@@ -68,10 +105,12 @@ window.addEventListener('DOMContentLoaded', () => {
       const id = idFrom(element.getAttribute(attr));
       if (id) return id;
     }
-    // Only named conversation properties are identities. Never accept arbitrary React UUIDs,
-    // message IDs, tool IDs, storage entries, or the most recently modified conversation.
+    // Under contextIsolation:true, own enumerable keys on native DOM nodes are empty [],
+    // so skip immediately when absent while retaining support for test/same-world fiber props.
+    const ownKeys = Object.keys(element);
+    if (!ownKeys.length) return undefined;
     try {
-      const key = Object.keys(element).find((name) => name.startsWith('__reactFiber') || name.startsWith('__reactInternalInstance'));
+      const key = ownKeys.find((name) => name.startsWith('__reactFiber') || name.startsWith('__reactInternalInstance'));
       let fiber = key ? (element as unknown as Record<string, ConversationFiber>)[key] : undefined;
       for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
         const props = fiber.memoizedProps;
@@ -90,7 +129,29 @@ window.addEventListener('DOMContentLoaded', () => {
     return undefined;
   }
 
-  function readTarget(composer: HTMLElement): Target | undefined {
+  function conversationTitle(element: HTMLElement): string | undefined {
+    for (const attr of ['data-conversation-title', 'data-cascade-title']) {
+      const value = titleFrom(element.getAttribute(attr));
+      if (value) return value;
+    }
+    try {
+      const key = Object.keys(element).find((name) => name.startsWith('__reactFiber') || name.startsWith('__reactInternalInstance'));
+      let fiber = key ? (element as unknown as Record<string, ConversationFiber>)[key] : undefined;
+      for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        if (!props || typeof props !== 'object') continue;
+        for (const value of [props.conversationTitle, props.cascadeTitle, props.conversation?.title, props.cascade?.title]) {
+          const title = titleFrom(value);
+          if (title) return title;
+        }
+      }
+    } catch {
+      /* Unknown React layout: leave title unavailable. */
+    }
+    return undefined;
+  }
+
+  function readTarget(composer: HTMLElement, composerCount?: number): Target | undefined {
     if (!composer.isConnected || !visible(composer)) return undefined;
     let scope = composer;
     let trigger = scope.querySelector<HTMLElement>(triggerSelector);
@@ -118,35 +179,61 @@ window.addEventListener('DOMContentLoaded', () => {
     const modelName = text(trigger);
     if (!modelName) return undefined;
     let conversationId = conversationIdentity(composer) || conversationIdentity(trigger);
-    const panel = composer.closest<HTMLElement>('[data-testid="conversation-view"], [data-testid="cascade-view"], [data-conversation-id], [data-cascade-id]');
+    const panel = composer.closest<HTMLElement>(
+      '[data-testid="conversation-view"], [data-testid="cascade-view"], [data-conversation-id], [data-cascade-id], [data-conversation-title], [data-cascade-title]',
+    );
     if (!conversationId && panel) conversationId = conversationIdentity(panel);
     // A route identifies only the sole composer; multi-pane/subagent views need their own IDs.
-    if (!conversationId && composers().length === 1) {
+    if (!conversationId && (composerCount ?? composers().length) === 1) {
       const route = `${window.location.pathname} ${window.location.hash}`;
       conversationId = idFrom(route.match(/(?:\/c\/|\/conversation\/)([a-f0-9-]{36})(?:[/?#\s]|$)/i)?.[1]);
     }
-    return { trigger, modelName, conversationId, key: `${conversationId || ''}\n${modelName}` };
+    const title =
+      conversationTitle(composer) ||
+      conversationTitle(trigger) ||
+      (panel ? conversationTitle(panel) : undefined) ||
+      titleFrom(panel?.querySelector<HTMLElement>('[data-testid="conversation-title"], [data-testid="cascade-title"]')?.textContent);
+    return {
+      trigger,
+      modelName,
+      conversationId,
+      ...(title ? { title } : {}),
+      key: `${conversationId || ''}\n${title || ''}\n${modelName}`,
+    };
   }
 
   function render(state: State): void {
+    if (stopped || yielded) return;
     const { usage, target, ring } = state;
     const limit = usage?.maxTokens;
-    const estimated = usage?.source === 'estimated' && typeof usage.currentTokens === 'number' && Number.isFinite(usage.currentTokens);
-    const count = estimated ? usage!.currentTokens! : 0;
-    let description = estimated
-      ? `Visible transcript estimate: ~${count.toLocaleString('en-US')} tokens`
-      : 'Context usage unavailable';
+    const hasCount =
+      (usage?.source === 'measured' || usage?.source === 'estimated') &&
+      typeof usage.currentTokens === 'number' &&
+      Number.isFinite(usage.currentTokens);
+    const measured = hasCount && usage?.source === 'measured';
+    const estimated = hasCount && usage?.source === 'estimated';
+    const count = hasCount ? usage!.currentTokens! : 0;
+    let description = measured
+      ? `Measured context usage: ${count.toLocaleString('en-US')} input tokens`
+      : estimated
+        ? `Visible transcript estimate: ~${count.toLocaleString('en-US')} tokens`
+        : 'Context usage unavailable';
     if (limit) description += ` / ${limit.toLocaleString('en-US')} context limit (${usage?.limitSource === 'configured' ? 'configured' : 'public catalog'})`;
-    description += '. Hidden prompts, tool definitions and images are not included; actual usage can be higher.';
-    if (!target.conversationId) description += ' The open conversation could not be identified.';
+    if (measured) {
+      description += '. Measured from latest provider response.';
+    } else {
+      description += '. Hidden prompts, tool definitions and images are not included; actual usage can be higher.';
+    }
+    if (!target.conversationId && !usage?.conversationId) description += ' The open conversation could not be identified.';
     if (!limit) description += ' Click to look up the model limit in the public catalog.';
     if (ring.title !== description) {
       ring.title = description;
       ring.setAttribute('aria-label', description);
     }
-    // This is visibly marked as an estimate; no fabricated measured percentage or safe/unsafe color.
-    const fraction = estimated && limit ? Math.max(0, Math.min(1, count / limit)) : 0;
-    const svg = `<svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" opacity=".25" stroke-width="2"/><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="44" stroke-dashoffset="${(44 * (1 - fraction)).toFixed(2)}"/><text x="10" y="14" text-anchor="middle" font-size="12" fill="currentColor">${estimated ? '~' : '?'}</text></svg>`;
+    // Estimates are visibly marked with '~'; measured usage shows the arc without '~' or '?'.
+    const fraction = hasCount && limit ? Math.max(0, Math.min(1, count / limit)) : 0;
+    const glyph = measured ? '' : estimated ? '~' : '?';
+    const svg = `<svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" opacity=".25" stroke-width="2"/><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="44" stroke-dashoffset="${(44 * (1 - fraction)).toFixed(2)}"/>${glyph ? `<text x="10" y="14" text-anchor="middle" font-size="12" fill="currentColor">${glyph}</text>` : ''}</svg>`;
     if (ring.innerHTML !== svg) ring.innerHTML = svg;
     const parent = target.trigger.parentElement;
     if (parent) {
@@ -156,8 +243,17 @@ window.addEventListener('DOMContentLoaded', () => {
     if (target.trigger.nextElementSibling !== ring) target.trigger.insertAdjacentElement('afterend', ring);
   }
 
+  function cleanupToolbarParents(): void {
+    for (const parent of Array.from(toolbarParents)) {
+      if (!parent.isConnected || !parent.querySelector('[data-agy-context-ring]')) {
+        parent.removeAttribute('data-agy-context-toolbar');
+        toolbarParents.delete(parent);
+      }
+    }
+  }
+
   async function request(state: State, force = false): Promise<void> {
-    if (stopped || states.get(state.composer) !== state) return;
+    if (stopped || yielded || document.hidden || states.get(state.composer) !== state) return;
     if (state.inFlight) {
       if (force) state.queued = true;
       return;
@@ -171,11 +267,13 @@ window.addEventListener('DOMContentLoaded', () => {
     try {
       const usage: Usage = await ipcRenderer.invoke('storage:get-chat-context-usage', {
         conversationId: requested.conversationId,
+        ...(requested.title ? { title: requested.title } : {}),
         modelName: requested.modelName,
         discoverLimit,
       });
+      if (stopped || yielded) return;
       const current = readTarget(state.composer);
-      if (stopped || !current || states.get(state.composer) !== state) return;
+      if (stopped || yielded || !current || states.get(state.composer) !== state) return;
       if (current.key !== requested.key) {
         state.target = current;
         state.usage = undefined;
@@ -184,7 +282,7 @@ window.addEventListener('DOMContentLoaded', () => {
         render(state);
         return;
       }
-      if (usage.conversationId && usage.conversationId !== requested.conversationId) return;
+      if (requested.conversationId && usage.conversationId && usage.conversationId !== requested.conversationId) return;
       state.target = current;
       if (typeof usage.maxTokens === 'number' && Number.isSafeInteger(usage.maxTokens) && usage.maxTokens > 0) {
         if (usage.limitSource === 'public-catalog')
@@ -193,17 +291,40 @@ window.addEventListener('DOMContentLoaded', () => {
         const cached = limits.get(requested.modelName);
         if (cached && Date.now() < cached.expires) Object.assign(usage, { maxTokens: cached.maxTokens, limitSource: cached.limitSource });
       }
-      state.usage = usage;
+      const hasValidCurrent =
+        (usage.source === 'measured' || usage.source === 'estimated') &&
+        typeof usage.currentTokens === 'number' &&
+        Number.isFinite(usage.currentTokens);
+      const hasValidPrevious =
+        (state.usage?.source === 'measured' || state.usage?.source === 'estimated') &&
+        typeof state.usage.currentTokens === 'number' &&
+        Number.isFinite(state.usage.currentTokens);
+      const sameConversation =
+        !usage.conversationId ||
+        !state.usage?.conversationId ||
+        usage.conversationId === state.usage.conversationId;
+      if (!hasValidCurrent && hasValidPrevious && sameConversation) {
+        state.usage = {
+          ...state.usage!,
+          ...(usage.conversationId ? { conversationId: usage.conversationId } : {}),
+          ...(typeof usage.maxTokens === 'number' && Number.isSafeInteger(usage.maxTokens) && usage.maxTokens > 0
+            ? { maxTokens: usage.maxTokens, limitSource: usage.limitSource }
+            : {}),
+        };
+      } else {
+        state.usage = usage;
+      }
       render(state);
     } catch {
+      if (stopped || yielded) return;
       const current = readTarget(state.composer);
       if (states.get(state.composer) === state && current && current.key === requested.key) {
-        state.usage = undefined;
+        if (!state.usage || state.usage.source === 'unavailable') state.usage = undefined;
         render(state);
       }
     } finally {
       state.inFlight = false;
-      if (state.queued && !stopped && states.get(state.composer) === state) {
+      if (state.queued && !stopped && !yielded && !document.hidden && states.get(state.composer) === state) {
         state.queued = false;
         void request(state, true);
       }
@@ -212,10 +333,13 @@ window.addEventListener('DOMContentLoaded', () => {
 
   function refresh(force = false): void {
     if (stopped) return;
+    syncCoexistenceState();
+    if (yielded || document.hidden) return;
     if (!namesPending && Date.now() - namesAt > 30_000) {
       namesAt = Date.now();
       namesPending = true;
       void ipcRenderer.invoke('storage:get-custom-models').then((models: { name?: string; displayName?: string }[]) => {
+        if (stopped || yielded) return;
         customNames = Array.isArray(models) ? models.flatMap((model) => [model.displayName, model.name])
           .filter((name): name is string => typeof name === 'string').map((name) => name.toLowerCase()) : [];
         schedule();
@@ -223,10 +347,11 @@ window.addEventListener('DOMContentLoaded', () => {
     }
     // One trigger owns one ring, even if future native DOM changes provide
     // several plausible composer containers for the same model control.
+    const activeComposers = composers();
     const targets = new Map<HTMLElement, Target>();
     const triggers = new Set<HTMLElement>();
-    for (const composer of composers()) {
-      const target = readTarget(composer);
+    for (const composer of activeComposers) {
+      const target = readTarget(composer, activeComposers.length);
       if (target && !triggers.has(target.trigger)) {
         targets.set(composer, target);
         triggers.add(target.trigger);
@@ -238,6 +363,7 @@ window.addEventListener('DOMContentLoaded', () => {
         states.delete(composer);
       }
     }
+    cleanupToolbarParents();
     for (const [composer, target] of targets) {
       let state = states.get(composer);
       let changed = false;
@@ -270,34 +396,139 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   function schedule(): void {
-    if (stopped || debounce) return;
+    if (stopped || yielded || document.hidden || debounce) return;
     debounce = setTimeout(() => { debounce = undefined; refresh(); }, 100);
   }
+
   const observer = new MutationObserver((records) => {
-    if (records.some((record) => !(record.target instanceof Element && record.target.closest('[data-agy-context-ring]')))) schedule();
+    if (stopped || yielded || document.hidden) return;
+    if (isPowertoolsRingActive()) {
+      yieldToPowertools();
+      return;
+    }
+    const relevant = records.some((record) => {
+      const target =
+        record.target instanceof Element
+          ? record.target
+          : record.target instanceof Node
+            ? record.target.parentElement
+            : null;
+      if (!target) return false;
+      return !target.closest(IGNORED_MUTATION_SELECTOR);
+    });
+    if (relevant) schedule();
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ['class', 'hidden', 'aria-hidden', 'data-conversation-id', 'data-cascade-id'] });
-  const focus = () => refresh(true);
-  const route = () => refresh(true);
+  function startBodyMonitoring(): void {
+    if (stopped || yielded) return;
+    if (!bodyObserving && document.body) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          'class',
+          'hidden',
+          'aria-hidden',
+          'data-conversation-id',
+          'data-cascade-id',
+          'data-conversation-title',
+          'data-cascade-title',
+          'data-model-label',
+        ],
+      });
+      bodyObserving = true;
+    }
+    if (!poll) {
+      // Polling also catches transcript appends with no renderer DOM change and missed SPA route events.
+      poll = setInterval(() => {
+        if (!document.hidden && !yielded) refresh();
+      }, 5000);
+    }
+  }
+
+  function teardownActiveRing(): void {
+    if (bodyObserving) {
+      observer.disconnect();
+      bodyObserving = false;
+    }
+    if (debounce) {
+      clearTimeout(debounce);
+      debounce = undefined;
+    }
+    if (poll) {
+      clearInterval(poll);
+      poll = undefined;
+    }
+    for (const state of states.values()) state.ring.remove();
+    states.clear();
+    for (const ring of Array.from(document.querySelectorAll('[data-agy-context-ring]'))) ring.remove();
+    for (const parent of toolbarParents) parent.removeAttribute('data-agy-context-toolbar');
+    toolbarParents.clear();
+    for (const toolbar of Array.from(document.querySelectorAll('[data-agy-context-toolbar]'))) {
+      toolbar.removeAttribute('data-agy-context-toolbar');
+    }
+  }
+
+  function yieldToPowertools(): void {
+    if (yielded) return;
+    yielded = true;
+    teardownActiveRing();
+  }
+
+  function resumeFromPowertools(): void {
+    if (!yielded || stopped) return;
+    yielded = false;
+    startBodyMonitoring();
+    if (!document.hidden) refresh(true);
+  }
+
+  function syncCoexistenceState(): void {
+    if (stopped) return;
+    const active = isPowertoolsRingActive();
+    if (active && !yielded) yieldToPowertools();
+    else if (!active && yielded) resumeFromPowertools();
+  }
+
+  const coexistenceObserver = new MutationObserver(() => syncCoexistenceState());
+  if (document.documentElement) {
+    coexistenceObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [POWERTOOLS_RING_ATTR],
+    });
+  }
+
+  const focus = () => {
+    syncCoexistenceState();
+    if (!yielded && !document.hidden) refresh(true);
+  };
+  const route = () => {
+    syncCoexistenceState();
+    if (!yielded && !document.hidden) refresh(true);
+  };
+  const onVisibilityChange = () => {
+    if (document.hidden || stopped) return;
+    syncCoexistenceState();
+    if (!yielded) refresh(true);
+  };
   window.addEventListener('focus', focus);
   window.addEventListener('popstate', route);
   window.addEventListener('hashchange', route);
-  // Polling also catches transcript appends with no renderer DOM change and missed SPA route events.
-  const poll = setInterval(() => refresh(), 5000);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('pagehide', () => {
     stopped = true;
-    observer.disconnect();
-    if (debounce) clearTimeout(debounce);
-    clearInterval(poll);
+    coexistenceObserver.disconnect();
+    teardownActiveRing();
     window.removeEventListener('focus', focus);
     window.removeEventListener('popstate', route);
     window.removeEventListener('hashchange', route);
-    for (const state of states.values()) state.ring.remove();
-    states.clear();
-    for (const parent of toolbarParents) parent.removeAttribute('data-agy-context-toolbar');
-    toolbarParents.clear();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     style.remove();
   }, { once: true });
-  refresh();
+
+  if (isPowertoolsRingActive()) {
+    yielded = true;
+  } else {
+    startBodyMonitoring();
+    refresh();
+  }
 });

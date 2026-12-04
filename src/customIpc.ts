@@ -9,6 +9,7 @@ export function registerCustomModelHandlers(): void {
   const manager = createModelManager(path.join(app.getPath('home'), '.gemini', 'antigravity'), cryptoStore, (url) =>
     shell.openExternal(url),
   );
+  manager.syncCatalog();
   const handle = (channel: string, action: (...args: unknown[]) => unknown) => {
     ipcMain.handle(channel, async (_event, ...args) => {
       try {

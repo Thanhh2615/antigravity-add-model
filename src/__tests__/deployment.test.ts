@@ -30,6 +30,7 @@ const roots: string[] = [];
 const installer = fileURLToPath(new URL('../../scripts/deploy.mjs', import.meta.url));
 const endpoint = 'https://daily-cloudcode-pa.googleapis.com';
 const patchedEndpoint = 'http://localhost:50999/v1internal/xxxxxxx';
+const noRunningProcesses = { listRunningProcesses: () => [] };
 
 function put(filename: string, contents: string | Buffer) {
   fs.mkdirSync(path.dirname(filename), { recursive: true });
@@ -133,15 +134,15 @@ describe('standalone deployment with real ASAR fixtures', () => {
     const original = fingerprint(f.resources);
     expect((await deploy({ ...f, check: true })).action).toBe('check');
     expect(fingerprint(f.resources)).toEqual(original);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(readArchive(f.resources, 'dist/lsDefaults.js')).toBe(sharedLsDefaults);
     expect(readArchive(f.resources, 'dist/languageServer.js')).toContain('args[args.indexOf(flag) + 1]');
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(readArchive(f.resources, 'dist/lsDefaults.js')).toBe(sharedLsDefaults);
     expect(readArchive(f.resources, 'dist/languageServer.js').match(/const __antigravityModelPatchUrl/g)).toHaveLength(
       1,
     );
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
   });
 
@@ -151,10 +152,10 @@ describe('standalone deployment with real ASAR fixtures', () => {
     const original = fingerprint(f.resources);
     expect((await deploy({ ...f, check: true })).action).toBe('check');
     expect(fingerprint(f.resources)).toEqual(original);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(readArchive(f.resources, 'dist/lsDefaults.js')).toBe(legacySharedLsDefaults);
     expect(readArchive(f.resources, 'dist/languageServer.js')).toContain('args[args.indexOf(flag) + 1]');
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
   });
 
@@ -279,11 +280,11 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('keeps restore data outside the installation and removes it after a restore', async () => {
     const f = await fixture();
     const original = fingerprint(f.resources);
-    const result = await deploy(f);
+    const result = await deploy(f, noRunningProcesses);
     expect(fs.readdirSync(f.resources).some((name) => name.startsWith('.antigravity'))).toBe(false);
     expect(path.relative(stateDirectory(f.resources), result.backup).startsWith('..')).toBe(false);
     expect(state(f.resources).original).toEqual(original);
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
     expectNoRestoreData(f.resources);
   });
@@ -298,9 +299,9 @@ describe('standalone deployment with real ASAR fixtures', () => {
       const aliasedResources = path.join(alias, 'resources');
       expect(stateDirectory(aliasedResources)).toBe(stateDirectory(f.resources));
       expect(stateDirectory(f.resources)).toBe(stateDirectory(fs.realpathSync(f.resources)));
-      const result = await deploy({ ...f, resources: aliasedResources });
+      const result = await deploy({ ...f, resources: aliasedResources }, noRunningProcesses);
       expect(path.relative(stateDirectory(f.resources), result.backup).startsWith('..')).toBe(false);
-      await deploy({ resources: f.resources, restore: true });
+      await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
       expectNoRestoreData(f.resources);
     },
   );
@@ -308,10 +309,10 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('restores from restore data that an earlier version left inside the installation, then removes it', async () => {
     const f = await fixture();
     const original = fingerprint(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const legacy = moveRestoreDataIntoInstallation(f.resources);
     expect(inspectForUpdate({ resources: f.resources }).status).toBe('managed');
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
     expect(fs.existsSync(legacy)).toBe(false);
     expectNoRestoreData(f.resources);
@@ -320,36 +321,36 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('moves restore data left inside the installation out of it on the next deployment', async () => {
     const f = await fixture();
     const original = fingerprint(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const legacy = moveRestoreDataIntoInstallation(f.resources);
     put(path.join(f.dist, 'desktop.js'), '// second patch\n');
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(fs.existsSync(legacy)).toBe(false);
     expect(state(f.resources).original).toEqual(original);
     expect(readArchive(f.resources, 'dist/modelPatch/desktop.js')).toBe('// second patch\n');
     expect(readArchive(f.resources, 'dist/main.js').match(/modelPatch\/desktop/g)).toHaveLength(1);
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
     expectNoRestoreData(f.resources);
   });
 
   it('treats restore data of an earlier app version as obsolete after an app update', async () => {
     const f = await fixture();
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     await installVendor(f.root, f.resources, '2.0.2');
     const upgraded = fingerprint(f.resources);
     // The update replaced the app; the old restore data must not block update checks.
     expect(inspectForUpdate({ resources: f.resources }).status).toBe('unmanaged');
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(fs.readdirSync(path.join(stateDirectory(f.resources), 'backups'))).toHaveLength(1);
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(upgraded);
     expectNoRestoreData(f.resources);
   });
 
   it('still refuses update checks when the same app version was changed outside the installer', async () => {
     const f = await fixture({ binary: endpoint });
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     put(path.join(f.resources, 'bin/language_server.exe'), 'changed outside the installer');
     expect(() => inspectForUpdate({ resources: f.resources })).toThrow('RESTORE_REFUSED');
   });
@@ -357,17 +358,17 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('ignores a stale legacy backup and creates a fresh restore point for an app upgrade', async () => {
     const f = await fixture();
     fs.copyFileSync(path.join(f.resources, 'app.asar'), path.join(f.resources, 'app.asar.backup'));
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const first = state(f.resources);
     await installVendor(f.root, f.resources, '2.0.2');
     const upgraded = fingerprint(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const second = state(f.resources);
     expect(second.version).toBe('2.0.2');
     expect(second.original).toEqual(upgraded);
     expect(second.backupId).not.toBe(first.backupId);
     expect(readArchive(f.resources, 'dist/vendor-only.js')).toContain('2.0.2');
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(upgraded);
     expect(JSON.parse(readArchive(f.resources, 'package.json')).version).toBe('2.0.2');
   });
@@ -375,15 +376,15 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('repeated patches retain the pristine restore point, then restore exact original bytes', async () => {
     const f = await fixture({ binary: endpoint });
     const original = fingerprint(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const first = state(f.resources);
     put(path.join(f.dist, 'desktop.js'), '// second patch\n');
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(state(f.resources).backupId).toBe(first.backupId);
     expect(state(f.resources).original).toEqual(original);
     expect(readArchive(f.resources, 'dist/modelPatch/desktop.js')).toBe('// second patch\n');
     expect(readArchive(f.resources, 'dist/main.js').match(/modelPatch\/desktop/g)).toHaveLength(1);
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
     expect(fs.existsSync(path.join(stateDirectory(f.resources), 'state.json'))).toBe(false);
   });
@@ -391,7 +392,7 @@ describe('standalone deployment with real ASAR fixtures', () => {
   it('recovers the vendor runtime when upgrading a recorded legacy overlay installation', async () => {
     const f = await fixture();
     const original = fingerprint(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const manifest = state(f.resources);
     // Model the previous installer's recorded overlay: the current main/preload
     // are stale, but the verified original archive still belongs to this version.
@@ -408,11 +409,11 @@ describe('standalone deployment with real ASAR fixtures', () => {
         patched: fingerprint(f.resources),
       }),
     );
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(readArchive(f.resources, 'dist/main.js')).toContain('// original 2.0.1');
     expect(readArchive(f.resources, 'dist/preload.js')).toContain("exposeInMainWorld('wsl'");
     expect(state(f.resources).backupId).toBe(manifest.backupId);
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
   });
 
@@ -454,6 +455,7 @@ describe('standalone deployment with real ASAR fixtures', () => {
     const original = fingerprint(f.resources);
     await expect(
       deploy(f, {
+        ...noRunningProcesses,
         rename: (source, destination) => {
           if (source.includes('candidate') && destination.endsWith('app.asar.unpacked'))
             throw new Error('simulated unpacked rename failure');
@@ -466,13 +468,14 @@ describe('standalone deployment with real ASAR fixtures', () => {
 
   it('rolls back archive, unpacked files, binary and old manifest if the final state swap fails', async () => {
     const f = await fixture({ binary: endpoint });
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const before = fingerprint(f.resources);
     const oldState = state(f.resources);
     await expect(
       deploy(
         { ...f, patchLanguageServer: true },
         {
+          ...noRunningProcesses,
           rename: (source, destination) => {
             if (source.endsWith('state.json') && destination.endsWith('state.json'))
               throw new Error('simulated state rename failure');
@@ -487,40 +490,48 @@ describe('standalone deployment with real ASAR fixtures', () => {
 
   it('refuses restore after an upstream update instead of downgrading it', async () => {
     const f = await fixture();
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     await installVendor(f.root, f.resources, '2.1.0');
     const upgraded = fingerprint(f.resources);
-    await expect(deploy({ resources: f.resources, restore: true })).rejects.toThrow('RESTORE_REFUSED');
+    await expect(deploy({ resources: f.resources, restore: true }, noRunningProcesses)).rejects.toThrow(
+      'RESTORE_REFUSED',
+    );
     expect(fingerprint(f.resources)).toEqual(upgraded);
   });
 
   it('refuses restore when only the language-server binary was upgraded', async () => {
     const f = await fixture({ binary: endpoint });
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     put(path.join(f.resources, 'bin/language_server.exe'), 'new upstream binary');
     const updated = fingerprint(f.resources);
-    await expect(deploy({ resources: f.resources, restore: true })).rejects.toThrow('RESTORE_REFUSED');
+    await expect(deploy({ resources: f.resources, restore: true }, noRunningProcesses)).rejects.toThrow(
+      'RESTORE_REFUSED',
+    );
     expect(fingerprint(f.resources)).toEqual(updated);
   });
 
   it('rejects a corrupted original backup before swapping anything', async () => {
     const f = await fixture();
-    const result = await deploy(f);
+    const result = await deploy(f, noRunningProcesses);
     const patched = fingerprint(f.resources);
     put(path.join(result.backup, 'app.asar'), 'corrupted backup');
-    await expect(deploy({ resources: f.resources, restore: true })).rejects.toThrow('BACKUP_INVALID');
+    await expect(deploy({ resources: f.resources, restore: true }, noRunningProcesses)).rejects.toThrow(
+      'BACKUP_INVALID',
+    );
     expect(fingerprint(f.resources)).toEqual(patched);
   });
 
   it('rejects a manifest containing a path traversal backup id', async () => {
     const f = await fixture();
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     const patched = fingerprint(f.resources);
     put(
       path.join(stateDirectory(f.resources), 'state.json'),
       JSON.stringify({ ...state(f.resources), backupId: '../../outside' }),
     );
-    await expect(deploy({ resources: f.resources, restore: true })).rejects.toThrow('INVALID_STATE');
+    await expect(deploy({ resources: f.resources, restore: true }, noRunningProcesses)).rejects.toThrow(
+      'INVALID_STATE',
+    );
     expect(fingerprint(f.resources)).toEqual(patched);
   });
 
@@ -587,23 +598,23 @@ describe('optional fixed-port Windows language-server patch', () => {
     const original = fingerprint(f.resources);
     const binary = path.join(f.resources, 'bin/language_server.exe');
     const originalBytes = fs.readFileSync(binary);
-    await deploy({ ...f, patchLanguageServer: true });
+    await deploy({ ...f, patchLanguageServer: true }, noRunningProcesses);
     expect(fs.readFileSync(binary).length).toBe(originalBytes.length);
     expect(fs.readFileSync(binary).includes(Buffer.from(endpoint))).toBe(false);
     expect(fs.readFileSync(binary).includes(Buffer.from(patchedEndpoint))).toBe(true);
     expect(JSON.parse(readArchive(f.resources, 'antigravity-proxy.json'))).toEqual({ requiredPort: 50999 });
     const first = state(f.resources);
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(state(f.resources).backupId).toBe(first.backupId);
     expect(JSON.parse(readArchive(f.resources, 'antigravity-proxy.json'))).toEqual({ requiredPort: 50999 });
-    await deploy({ resources: f.resources, restore: true });
+    await deploy({ resources: f.resources, restore: true }, noRunningProcesses);
     expect(fingerprint(f.resources)).toEqual(original);
   });
 
   it('honors an already-patched legacy endpoint without rewriting the binary', async () => {
     const f = await fixture({ binary: patchedEndpoint });
     const before = fs.readFileSync(path.join(f.resources, 'bin/language_server.exe'));
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(fs.readFileSync(path.join(f.resources, 'bin/language_server.exe'))).toEqual(before);
     expect(JSON.parse(readArchive(f.resources, 'antigravity-proxy.json'))).toEqual({ requiredPort: 50999 });
   });
@@ -611,7 +622,7 @@ describe('optional fixed-port Windows language-server patch', () => {
   it('does not patch a pristine binary unless explicitly requested', async () => {
     const f = await fixture({ binary: endpoint });
     const before = fs.readFileSync(path.join(f.resources, 'bin/language_server.exe'));
-    await deploy(f);
+    await deploy(f, noRunningProcesses);
     expect(fs.readFileSync(path.join(f.resources, 'bin/language_server.exe'))).toEqual(before);
     expect(asar.listPackage(path.join(f.resources, 'app.asar'))).not.toContain('/antigravity-proxy.json');
   });
@@ -636,5 +647,71 @@ describe('optional fixed-port Windows language-server patch', () => {
     expect(() => parseArgs(['--check', '--restore'])).toThrow('USAGE');
     expect(() => parseArgs(['--restore', '--patch-language-server'])).toThrow('USAGE');
     expect(() => parseArgs(['--unknown'])).toThrow('USAGE');
+  });
+});
+
+describe('running-process guard and non-fatal staging cleanup', () => {
+  it('keeps swap success, releases deploy.lock, and warns when staging cleanup hits EPERM', async () => {
+    const f = await fixture({ binary: endpoint });
+    const original = fingerprint(f.resources);
+    const result = await deploy(
+      { ...f, patchLanguageServer: true },
+      {
+        listRunningProcesses: () => [],
+        removeStaging: () => {
+          const error = new Error('EPERM: operation not permitted, rmdir') as NodeJS.ErrnoException;
+          error.code = 'EPERM';
+          throw error;
+        },
+      },
+    );
+
+    expect(result.action).toBe('apply');
+    expect(result.warnings?.some((warning: string) => warning.includes('.antigravity-patch-'))).toBe(true);
+    expect(fs.existsSync(path.join(stateDirectory(f.resources), 'deploy.lock'))).toBe(false);
+    expect(fs.readdirSync(f.resources).some((name) => name.startsWith('.antigravity-patch-'))).toBe(true);
+    expect(state(f.resources).patched).toEqual(fingerprint(f.resources));
+    expect(readArchive(f.resources, 'dist/modelPatch/desktop.js')).toBe('// patch desktop.js\n');
+
+    await deploy({ resources: f.resources, restore: true }, { listRunningProcesses: () => [] });
+    expect(fingerprint(f.resources)).toEqual(original);
+    expectNoRestoreData(f.resources);
+  });
+
+  it('refuses apply and restore before creating deploy.lock or staging when install processes are running', async () => {
+    const f = await fixture({ binary: endpoint });
+    const original = fingerprint(f.resources);
+    const running = [
+      {
+        pid: 6840,
+        name: 'language_server.exe',
+        path: path.join(f.resources, 'bin', 'language_server.exe'),
+      },
+    ];
+
+    await expect(
+      deploy({ ...f, patchLanguageServer: true }, { listRunningProcesses: () => running }),
+    ).rejects.toThrow(/APP_RUNNING[\s\S]*6840[\s\S]*language_server\.exe/);
+    expect(fs.existsSync(path.join(stateDirectory(f.resources), 'deploy.lock'))).toBe(false);
+    expect(fs.readdirSync(f.resources).some((name) => name.startsWith('.antigravity-patch-'))).toBe(false);
+    expectNoRestoreData(f.resources);
+    expect(fingerprint(f.resources)).toEqual(original);
+
+    const checkResult = await deploy({ ...f, check: true }, { listRunningProcesses: () => running });
+    expect(checkResult.action).toBe('check');
+
+    await deploy({ ...f, patchLanguageServer: true }, { listRunningProcesses: () => [] });
+    const patched = fingerprint(f.resources);
+
+    await expect(
+      deploy({ resources: f.resources, restore: true }, { listRunningProcesses: () => running }),
+    ).rejects.toThrow(/APP_RUNNING[\s\S]*6840[\s\S]*language_server\.exe/);
+    expect(fs.existsSync(path.join(stateDirectory(f.resources), 'deploy.lock'))).toBe(false);
+    expect(fs.readdirSync(f.resources).some((name) => name.startsWith('.antigravity-patch-'))).toBe(false);
+    expect(fingerprint(f.resources)).toEqual(patched);
+
+    await deploy({ resources: f.resources, restore: true }, { listRunningProcesses: () => [] });
+    expect(fingerprint(f.resources)).toEqual(original);
+    expectNoRestoreData(f.resources);
   });
 });

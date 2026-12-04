@@ -211,9 +211,10 @@ async function fixture(
     Response,
     Request,
   });
+  const nativeFetch = vi.fn(async () => new Response('{"models":{}}', { headers: { 'content-type': 'application/json' } }));
   Object.assign(dom.window, {
     nativeStorage: vendorStorage,
-    fetch: vi.fn(async () => new Response('{"models":{}}', { headers: { 'content-type': 'application/json' } })),
+    fetch: nativeFetch,
     confirm: vi.fn(() => {
       throw new Error('Blocking native confirmation dialogs must not be used.');
     }),
@@ -236,7 +237,7 @@ async function fixture(
     node!.click();
     await settle();
   }
-  return { dom, document, invoke, handlers, input, click, vendorStorage, getModels: () => models };
+  return { dom, document, invoke, handlers, input, click, vendorStorage, nativeFetch, getModels: () => models };
 }
 
 describe('custom model settings in the preserved vendor preload', () => {
@@ -1680,13 +1681,13 @@ describe('Google fleet and native picker search', () => {
     // Clicking native checkmark accessory on selected row toggles the Thinking effort submenu
     const accessory = selectedRow.querySelector<HTMLElement>('[data-agy-effort-accessory]')!;
     accessory.click();
-    expect(menu.querySelector('.agy-reasoning-panel')).toBeTruthy();
+    expect(f.document.querySelector('.agy-reasoning-panel')).toBeTruthy();
     accessory.click();
-    expect(menu.querySelector('.agy-reasoning-panel')).toBeNull();
+    expect(f.document.querySelector('.agy-reasoning-panel')).toBeNull();
 
     // Hovering selected row still opens the native-styled Thinking effort submenu
     selectedRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
-    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     expect(panel).toBeTruthy();
     expect(panel.querySelector('.agy-reasoning-header')?.textContent).toContain('Thinking effort');
     expect(panel.querySelector('.agy-reasoning-info svg')?.classList.contains('native-info')).toBe(true);
@@ -1717,7 +1718,7 @@ describe('Google fleet and native picker search', () => {
     menu.querySelector<HTMLElement>('[data-model="models/deepseek-flash"]')!.dispatchEvent(
       new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
     );
-    const panelWithNativeCheck = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const panelWithNativeCheck = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     expect(panelWithNativeCheck.querySelector('.agy-reasoning-check[data-selected="true"] svg')?.classList.contains('native-orchestrator-check')).toBe(true);
     // Restore custom checkmark wrap for remaining assertions
     menu.setAttribute('data-state', 'closed');
@@ -1730,7 +1731,7 @@ describe('Google fleet and native picker search', () => {
     menu.querySelector<HTMLElement>('[data-model="models/codex-astra"]')!.dispatchEvent(
       new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
     );
-    const activePanelAfterRestore = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const activePanelAfterRestore = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
 
     const optionLabels = [...activePanelAfterRestore.querySelectorAll('.agy-reasoning-option-label')].map((el) => el.textContent);
     expect(optionLabels).toContain('Extra High');
@@ -1877,7 +1878,7 @@ describe('Google fleet and native picker search', () => {
 
     const selectedRow = menu.querySelector<HTMLElement>('[data-model="models/codex-native"]')!;
     selectedRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
-    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     expect(panel).toBeTruthy();
     expect(panel.classList.contains('agy-overlay')).toBe(true);
     expect(panel.classList.contains('surface-glass')).toBe(true);
@@ -1913,7 +1914,7 @@ describe('Google fleet and native picker search', () => {
     minMenu.querySelector<HTMLElement>('[data-model="models/deepseek-native"]')!.dispatchEvent(
       new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
     );
-    const fallbackPanel = minMenu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const fallbackPanel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     const fallbackInfo = fallbackPanel.querySelector('.agy-reasoning-info svg')!;
     const fallbackCheck = fallbackPanel.querySelector('.agy-reasoning-check[data-selected="true"] svg')!;
     expect(fallbackInfo.getAttribute('viewBox')).toBe('0 -960 960 960');
@@ -2026,11 +2027,11 @@ describe('Google fleet and native picker search', () => {
       <div role="menuitem">View Usage</div>
     `;
     f.document.body.append(menu);
-    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
     menu.querySelector<HTMLElement>('[data-model="models/codex-astra"]')!.dispatchEvent(
       new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
     );
-    const highBtn = [...menu.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+    const highBtn = [...f.document.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
       (btn) => btn.dataset.effort === 'high',
     )!;
     highBtn.click();
@@ -2089,11 +2090,11 @@ describe('Google fleet and native picker search', () => {
       <div role="menuitem" aria-haspopup="menu">View Usage</div>
     `;
     f.document.body.append(menu);
-    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
 
     const terraRow = menu.querySelector<HTMLElement>('[data-model="models/codex-terra"]')!;
     terraRow.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
-    const panel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     const unselectedOpt = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
       (btn) => btn.getAttribute('aria-checked') === 'false',
     )!;
@@ -2110,7 +2111,7 @@ describe('Google fleet and native picker search', () => {
     menu.setAttribute('data-state', 'closed');
     await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeNull());
     menu.setAttribute('data-state', 'open');
-    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
 
     // Also test dynamic selected accessory binding when native check span is added after mount
     const dynamicCheck = f.document.createElement('span');
@@ -2119,7 +2120,7 @@ describe('Google fleet and native picker search', () => {
     terraRow.append(dynamicCheck);
     await vi.waitFor(() => expect(dynamicCheck.hasAttribute('data-agy-effort-accessory')).toBe(true));
     dynamicCheck.click();
-    const nativeVarsPanel = menu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    const nativeVarsPanel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
     expect(nativeVarsPanel).toBeTruthy();
     const nativeUnsel = [...nativeVarsPanel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
       (btn) => btn.getAttribute('aria-checked') === 'false',
@@ -2192,17 +2193,801 @@ describe('Google fleet and native picker search', () => {
       <div role="menuitem" aria-haspopup="menu">View Usage</div>
     `;
     f.document.body.append(menu);
-    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy(), { timeout: 100 });
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
     const row = menu.querySelector<HTMLElement>('[data-model="models/codex-err"]')!;
     row.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
-    const highBtn = [...menu.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+    const highBtn = [...f.document.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
       (btn) => btn.dataset.effort === 'high',
     )!;
     highBtn.click();
     await vi.waitFor(() => {
-      expect(menu.querySelector('.agy-reasoning-error')?.textContent).toContain('Could not save thinking effort');
+      expect(f.document.querySelector('.agy-reasoning-error')?.textContent).toContain('Disk locked');
     });
     expect(highBtn.disabled).toBe(false);
-    expect(menu.querySelector('.agy-reasoning-panel')?.hasAttribute('aria-busy')).toBe(false);
+    expect(f.document.querySelector('.agy-reasoning-panel')?.hasAttribute('aria-busy')).toBe(false);
+  });
+
+  it('supports reasoning effort across OpenAI-compatible, Anthropic, and Google providers with valid default effort options', async () => {
+    const models = [
+      { ...model, name: 'models/claude-sonnet', displayName: 'Claude Sonnet', provider: 'anthropic', apiFormat: 'anthropic', externalModelName: 'claude-sonnet-4-6', reasoningEffort: 'max' },
+      { ...model, name: 'models/gemini-pro', displayName: 'Gemini Custom', provider: 'google', apiFormat: 'google', externalModelName: 'gemini-2.5-pro', reasoningEffort: 'high' },
+      { ...model, name: 'models/openrouter-r1', displayName: 'OpenRouter R1', provider: 'openrouter', apiFormat: 'openai', apiUrl: 'https://openrouter.ai/api/v1/chat/completions', externalModelName: 'deepseek/deepseek-r1', reasoningEffort: 'high' },
+      { ...model, name: 'models/ollama-qwen', displayName: 'Ollama Qwen', provider: 'ollama', apiFormat: 'openai', apiUrl: 'http://127.0.0.1:11434/v1', externalModelName: 'qwen3:8b', reasoningEffort: 'medium' },
+      { ...model, name: 'models/openai-gpt', displayName: 'OpenAI GPT', provider: 'openai', apiFormat: 'openai', externalModelName: 'o3', reasoningEffort: 'low' },
+      { ...model, name: 'models/no-think', displayName: 'No Think', provider: 'anthropic', apiFormat: 'anthropic', externalModelName: 'claude-haiku', supportsThinking: false },
+    ];
+    const f = await fixture(
+      `<button type="button" data-testid="model-selector-trigger" data-model-label="Claude Sonnet">
+         <span>Claude Sonnet</span>
+       </button>
+       <section id="settings"><h2>Models &amp; Usage</h2></section>`,
+      models,
+    );
+    await settle();
+
+    // Trigger shows effort for Anthropic model
+    const trigger = f.document.querySelector<HTMLElement>('[data-testid="model-selector-trigger"]')!;
+    expect(trigger.querySelector('.agy-trigger-effort')?.textContent).toBe(' Max');
+
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" data-model="models/claude-sonnet"><span>Claude Sonnet</span></div>
+      <div role="menuitem" data-model="models/gemini-pro"><span>Gemini Custom</span></div>
+      <div role="menuitem" data-model="models/openrouter-r1"><span>OpenRouter R1</span></div>
+      <div role="menuitem" data-model="models/ollama-qwen"><span>Ollama Qwen</span></div>
+      <div role="menuitem" data-model="models/openai-gpt"><span>OpenAI GPT</span></div>
+      <div role="menuitem" data-model="models/no-think"><span>No Think</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+
+    await vi.waitFor(() => {
+      expect(menu.querySelector('[data-model="models/claude-sonnet"] .agy-reasoning-value')?.textContent).toBe('Max');
+      expect(menu.querySelector('[data-model="models/gemini-pro"] .agy-reasoning-value')?.textContent).toBe('High');
+      expect(menu.querySelector('[data-model="models/openrouter-r1"] .agy-reasoning-value')?.textContent).toBe('High');
+      expect(menu.querySelector('[data-model="models/ollama-qwen"] .agy-reasoning-value')?.textContent).toBe('Medium');
+    });
+    expect(menu.querySelector('[data-model="models/no-think"] .agy-reasoning-control')).toBeNull();
+
+    // OpenAI Chat Completions must NOT show 'max' or 'ultra' by default
+    menu.querySelector<HTMLElement>('[data-model="models/openai-gpt"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    let panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    let values = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].map((b) => b.dataset.effort);
+    expect(values).not.toContain('max');
+    expect(values).not.toContain('ultra');
+
+    // Anthropic and OpenRouter allow 'max' (but not 'ultra') when unset
+    menu.querySelector<HTMLElement>('[data-model="models/claude-sonnet"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    values = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].map((b) => b.dataset.effort);
+    expect(values).toContain('max');
+    expect(values).not.toContain('ultra');
+
+    menu.querySelector<HTMLElement>('[data-model="models/openrouter-r1"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    panel = f.document.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    values = [...panel.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].map((b) => b.dataset.effort);
+    expect(values).toContain('max');
+    expect(values).not.toContain('ultra');
+  });
+
+  it('edits supportsThinking, supportedReasoningEfforts, and defaultReasoningEffort in the Settings modal', async () => {
+    const f = await fixture(undefined, [model]);
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+
+    // Standard OpenAI modal defaults exclude max/ultra
+    const effortSelect = f.document.getElementById('agy-reasoning-effort') as HTMLSelectElement;
+    const defaultSelect = f.document.getElementById('agy-default-reasoning-effort') as HTMLSelectElement;
+    expect(effortSelect).toBeTruthy();
+    expect(defaultSelect).toBeTruthy();
+    expect([...effortSelect.options].map((o) => o.value)).not.toContain('max');
+    expect([...effortSelect.options].map((o) => o.value)).not.toContain('ultra');
+
+    const thinkingSelect = f.input('agy-supports-thinking', 'true') as unknown as HTMLSelectElement;
+    expect(thinkingSelect.value).toBe('true');
+
+    for (const val of ['low', 'medium', 'high']) {
+      const box = f.document.querySelector<HTMLInputElement>(`#agy-supported-reasoning-efforts input[value="${val}"]`)!;
+      expect(box).toBeTruthy();
+      box.checked = true;
+      box.dispatchEvent(new f.dom.window.Event('change', { bubbles: true }));
+    }
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(['', 'low', 'medium', 'high']);
+    expect([...defaultSelect.options].map((o) => o.value)).toEqual(['', 'low', 'medium', 'high']);
+
+    defaultSelect.value = 'medium';
+    defaultSelect.dispatchEvent(new f.dom.window.Event('change', { bubbles: true }));
+    effortSelect.value = 'high';
+    await f.click('Save model');
+
+    expect(f.getModels()[0]).toMatchObject({
+      supportsThinking: true,
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'medium',
+      reasoningEffort: 'high',
+    });
+
+    // Re-open Edit and verify persisted controls
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+    expect(f.input('agy-supports-thinking').value).toBe('true');
+    expect(f.input('agy-default-reasoning-effort').value).toBe('medium');
+    expect(
+      [...f.document.querySelectorAll<HTMLInputElement>('#agy-supported-reasoning-efforts input:checked')].map((i) => i.value),
+    ).toEqual(['low', 'medium', 'high']);
+  });
+
+  it('preserves legacy anthropic apiFormat for deepseek/kimi/fireworks/lmstudio/llamacpp when apiFormat is omitted', async () => {
+    for (const provider of ['deepseek', 'kimi', 'fireworks', 'lmstudio', 'llamacpp']) {
+      const legacyModel = {
+        name: `models/legacy-${provider}`,
+        displayName: `Legacy ${provider}`,
+        provider,
+        apiUrl: 'https://legacy.example/v1/messages',
+        apiKey: '********',
+        externalModelName: `${provider}-chat`,
+        enabled: true,
+      };
+      const f = await fixture(undefined, [legacyModel]);
+      await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+      expect(f.input('agy-api-format').value).toBe('anthropic');
+      await f.click('Save model');
+      expect(f.getModels()[0].apiFormat).toBe('anthropic');
+    }
+  });
+
+  it('prevents Edit -> Fetch -> Add Selected from leaking model A hidden fields onto model B, and preserves hidden fields on Duplicate', async () => {
+    const modelA = {
+      ...model,
+      name: 'models/model-a',
+      displayName: 'Model A',
+      externalModelName: 'model-a',
+      supportsThinking: false,
+      supportsVision: false,
+      idleTimeout: 12000,
+      retryBudgetMs: 90000,
+      gateway: true,
+      contextWindow: 32000,
+      description: 'Secret Model A description',
+      supportedReasoningEfforts: ['low'],
+      defaultReasoningEffort: 'low',
+    };
+    const f = await fixture(undefined, [modelA]);
+    f.handlers['storage:discover-models'] = () => ({
+      success: true,
+      models: [{ id: 'model-b', displayName: 'Model B', contextWindow: 128000, maxOutputTokens: 16384, supportsVision: true, supportsThinking: true }],
+    });
+
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+    await f.click('Fetch provider models');
+    await f.click('Select all');
+    await f.click('Add selected');
+
+    const modelB = f.getModels().find((entry) => entry.externalModelName === 'model-b')!;
+    expect(modelB).toBeTruthy();
+    expect(modelB.supportsThinking).toBe(true);
+    expect(modelB.supportsVision).toBe(true);
+    expect(modelB.contextWindow).toBe(128000);
+    expect(modelB.gateway).toBeUndefined();
+    expect(modelB.idleTimeout).toBeUndefined();
+    expect(modelB.retryBudgetMs).toBeUndefined();
+    expect(modelB.supportedReasoningEfforts).toBeUndefined();
+    expect(modelB.defaultReasoningEffort).toBeUndefined();
+    expect(modelB.description || '').toBe('');
+    await f.click('Close');
+
+    // Duplicate MUST preserve supportsThinking, idleTimeout, retryBudgetMs, gateway
+    const rowA = f.document.querySelector<HTMLElement>('[data-model-name="models/model-a"]')!;
+    await f.click('Duplicate', rowA);
+    await f.click('Save model');
+    const dupA = f.getModels().find((entry) => entry.name === 'models/model-a-copy')!;
+    expect(dupA).toMatchObject({
+      copyFrom: 'models/model-a',
+      supportsThinking: false,
+      idleTimeout: 12000,
+      retryBudgetMs: 90000,
+      gateway: true,
+    });
+    expect(dupA).not.toHaveProperty('originalName');
+  });
+
+  it('aligns Google account masked secret detection with ModelStore without false positives on tokens containing ***', async () => {
+    const f = await fixture(undefined, [
+      {
+        ...model,
+        provider: 'google-cloudcode',
+        apiFormat: 'google',
+        apiKey: '',
+        googleAccounts: [
+          {
+            id: 'acc-1',
+            clientId: 'desktop.apps.googleusercontent.com',
+            refreshToken: '********',
+            accessToken: '********',
+            authMode: 'antigravity',
+          },
+        ],
+      },
+    ]);
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+    await f.click('Edit account');
+    f.input('agy-account-id', 'acc-renamed');
+    await f.click('Apply account');
+    expect(f.document.querySelector('[role="dialog"]')!.textContent).toContain('Keep the account ID unchanged');
+
+    // Real credential containing *** or ... must be allowed when changing account ID
+    f.input('agy-account-refresh-token', '1//0g_real***token...value');
+    f.input('agy-account-access-token', 'ya29.real***access');
+    await f.click('Apply account');
+    expect(f.document.getElementById('agy-google-accounts-list')!.textContent).toContain('acc-renamed');
+  });
+
+  it('handles duplicate displayName collision between native and custom models in picker and composer trigger', async () => {
+    const customOpus = {
+      ...model,
+      name: 'models/my-opus',
+      displayName: 'Claude Opus 4.5',
+      provider: 'anthropic',
+      apiFormat: 'anthropic',
+      externalModelName: 'claude-opus-4-5',
+      reasoningEffort: 'high',
+    };
+    const f = await fixture(
+      `<button type="button" data-testid="model-selector-trigger" data-model-label="Claude Opus 4.5">
+         <span>Claude Opus 4.5</span>
+       </button>
+       <section id="settings"><h2>Models &amp; Usage</h2></section>`,
+      [customOpus],
+    );
+    await settle();
+
+    // Feed native + disambiguated custom catalog through fetch so preload sees the collision
+    const catalogPayload = {
+      models: {
+        native_opus: { displayName: 'Claude Opus 4.5', model: 'MODEL_NATIVE_OPUS' },
+      },
+    };
+    f.nativeFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify(catalogPayload), { headers: { 'content-type': 'application/json' } }),
+    );
+    const catalogRes = await (await f.dom.window.fetch('http://127.0.0.1:50999/fetchAvailableModels')).json();
+    expect(catalogRes.models['custom-claude-opus-4-5'].displayName).toBe('Claude Opus 4.5 (my-opus)');
+
+    // Native trigger MUST NOT display .agy-trigger-effort even before opening the menu
+    const trigger = f.document.querySelector<HTMLElement>('[data-testid="model-selector-trigger"]')!;
+    expect(trigger.querySelector('.agy-trigger-effort')).toBeNull();
+
+    // Trigger open menu containing BOTH native row and disambiguated custom row
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" class="flex items-center"><span>Claude Opus 4.5</span></div>
+      <div role="menuitem" class="flex items-center"><span>Claude Opus 4.5 (my-opus)</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+
+    await vi.waitFor(() => {
+      const rows = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+      const nativeRow = rows.find((r) => r.textContent?.trim() === 'Claude Opus 4.5')!;
+      const customRow = rows.find((r) => r.textContent?.includes('Claude Opus 4.5 (my-opus)'))!;
+      expect(nativeRow.querySelector('.agy-reasoning-control')).toBeNull();
+      expect(customRow.querySelector('.agy-reasoning-value')?.textContent).toBe('High');
+    });
+
+    // Disambiguated custom trigger DOES display .agy-trigger-effort
+    trigger.setAttribute('data-model-label', 'Claude Opus 4.5 (my-opus)');
+    trigger.querySelector('span')!.textContent = 'Claude Opus 4.5 (my-opus)';
+    await vi.waitFor(() => {
+      expect(trigger.querySelector('.agy-trigger-effort')?.textContent).toBe(' High');
+    });
+  });
+
+  it('does not overwrite full customModelsCache with stripped pickerModels on cold save and refreshes on stale-target error', async () => {
+    const richModel = {
+      ...model,
+      name: 'models/cold-rich',
+      displayName: 'Cold Rich',
+      externalModelName: 'cold-rich',
+      contextWindow: 128000,
+      maxOutputTokens: 16384,
+      supportsVision: true,
+      supportsThinking: true,
+      reasoningEffort: 'low',
+    };
+    const f = await fixture('<div>No settings here</div>', [richModel], 'http://127.0.0.1:54321/c/conv');
+    // Seed ONLY sessionStorage picker cache (customModelsCache remains cold/empty)
+    f.dom.window.sessionStorage.setItem(
+      'agy_custom_models_picker_cache_v1',
+      JSON.stringify([
+        {
+          name: richModel.name,
+          displayName: richModel.displayName,
+          provider: richModel.provider,
+          apiUrl: richModel.apiUrl,
+          externalModelName: richModel.externalModelName,
+          apiFormat: richModel.apiFormat,
+          enabled: true,
+          supportsThinking: true,
+          reasoningEffort: 'low',
+        },
+      ]),
+    );
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" data-model="models/cold-rich"><span>Cold Rich</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
+
+    const row = menu.querySelector<HTMLElement>('[data-model="models/cold-rich"]')!;
+    row.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const highBtn = [...f.document.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.dataset.effort === 'high',
+    )!;
+    highBtn.click();
+    await vi.waitFor(() => expect(row.querySelector('.agy-reasoning-value')?.textContent).toBe('High'));
+
+    // Fetch fallback must NOT use stripped pickerModels (must fetch full richModel from IPC!)
+    const resp = await f.dom.window.fetch('http://127.0.0.1:50999/fetchAvailableModels');
+    const json = await resp.json();
+    expect(json.models['custom-cold-rich']).toMatchObject({
+      maxTokens: 128000,
+      maxOutputTokens: 16384,
+      supportsImages: true,
+      supportsThinking: true,
+    });
+
+    // Now simulate stale-target error from backend -> surfaces exact error and refreshes models
+    const callsBeforeStale = f.invoke.mock.calls.filter(([ch]) => ch === 'storage:get-custom-models').length;
+    f.handlers['storage:set-model-reasoning-effort'] = () => ({
+      success: false,
+      error: 'The selected model changed or is unavailable',
+    });
+    row.dispatchEvent(new f.dom.window.MouseEvent('mouseenter', { bubbles: true }));
+    const medBtn = [...f.document.querySelectorAll<HTMLButtonElement>('.agy-reasoning-option')].find(
+      (btn) => btn.dataset.effort === 'medium',
+    )!;
+    medBtn.click();
+    await vi.waitFor(() => {
+      expect(f.document.querySelector('.agy-reasoning-error')?.textContent).toContain(
+        'The selected model changed or is unavailable',
+      );
+      expect(f.invoke.mock.calls.filter(([ch]) => ch === 'storage:get-custom-models').length).toBeGreaterThan(
+        callsBeforeStale,
+      );
+    });
+  });
+
+  it('mounts panel on document.body without nested role=button inside button rows, and keeps Popover top-layer when available', async () => {
+    const f = await fixture(undefined, [{ ...model, reasoningEffort: 'low' }]);
+    await settle();
+
+    // Case 1: <button role="menuitem"> row without Popover API
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <button type="button" role="menuitem" data-model="models/primary"><span>Primary</span></button>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-trigger')).toBeTruthy());
+
+    const btnRow = menu.querySelector<HTMLElement>('[data-model="models/primary"]')!;
+    const triggerSpan = btnRow.querySelector<HTMLElement>('.agy-reasoning-trigger')!;
+    expect(triggerSpan.tagName).toBe('SPAN');
+    expect(triggerSpan.hasAttribute('role')).toBe(false);
+    expect(triggerSpan.hasAttribute('tabindex')).toBe(false);
+
+    triggerSpan.click();
+    const bodyPanel = f.document.body.querySelector<HTMLElement>(':scope > .agy-reasoning-panel')!;
+    expect(bodyPanel).toBeTruthy();
+    expect(menu.querySelector('.agy-reasoning-panel')).toBeNull();
+    expect(bodyPanel.hasAttribute('popover')).toBe(false);
+
+    // Case 2: Popover API available on HTMLElement -> mounts inside menu with popover="manual"
+    menu.remove();
+    const showPopover = vi.fn();
+    const hidePopover = vi.fn();
+    Object.defineProperty(f.dom.window.HTMLElement.prototype, 'showPopover', { value: showPopover, configurable: true });
+    Object.defineProperty(f.dom.window.HTMLElement.prototype, 'hidePopover', { value: hidePopover, configurable: true });
+
+    const topMenu = f.document.createElement('div');
+    topMenu.setAttribute('role', 'menu');
+    topMenu.setAttribute('data-state', 'open');
+    topMenu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" data-model="models/primary"><span>Primary</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(topMenu);
+    await vi.waitFor(() => expect(topMenu.querySelector('.agy-reasoning-trigger')).toBeTruthy());
+    topMenu.querySelector<HTMLElement>('[data-model="models/primary"]')!.dispatchEvent(
+      new f.dom.window.MouseEvent('mouseenter', { bubbles: true }),
+    );
+    const popoverPanel = topMenu.querySelector<HTMLElement>('.agy-reasoning-panel')!;
+    expect(popoverPanel).toBeTruthy();
+    expect(popoverPanel.getAttribute('popover')).toBe('manual');
+    expect(showPopover).toHaveBeenCalledOnce();
+  });
+
+  it('does not reset the 150ms MutationObserver debounce timer on own injected mutations', async () => {
+    const f = await fixture();
+    await settle();
+    const clearSpy = vi.spyOn(f.dom.window, 'clearTimeout');
+    const setSpy = vi.spyOn(f.dom.window, 'setTimeout');
+
+    // Open menu -> initial external mutation schedules 150ms debounce once
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" data-model="models/primary"><span>Primary</span></div>
+      <div role="menuitem">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-trigger')).toBeTruthy());
+    await settle();
+
+    clearSpy.mockClear();
+    setSpy.mockClear();
+
+    // Trigger own injected DOM mutations inside .agy-reasoning-control and .agy-model-search-box
+    const valueEl = menu.querySelector<HTMLElement>('.agy-reasoning-value')!;
+    valueEl.textContent = 'Medium';
+    const searchBox = menu.querySelector<HTMLElement>('.agy-model-search-box')!;
+    searchBox.append(f.document.createElement('span'));
+    await settle();
+
+    const debounceCalls = setSpy.mock.calls.filter(([, delay]) => delay === 150);
+    expect(debounceCalls).toHaveLength(0);
+    expect(clearSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses [data-agy-reasoning-row] instead of global .flex:has(...) selectors and cleans up the attribute on close', async () => {
+    const codexModel = {
+      ...model,
+      name: 'models/codex-perf',
+      displayName: 'Codex Perf',
+      externalModelName: 'codex-perf',
+      reasoningEffort: 'medium',
+    };
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [codexModel]);
+    await settle();
+
+    const styleText = f.document.getElementById('agy-manager-style')?.textContent || '';
+    expect(styleText).not.toContain(':has(');
+    expect(styleText).toContain('[data-agy-reasoning-row]');
+
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML = `
+      <div>Model</div>
+      <div role="menuitem" class="flex items-center" data-model="models/codex-perf"><span>Codex Perf</span></div>
+      <div role="menuitem" aria-haspopup="menu">View Usage</div>
+    `;
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeTruthy());
+    const row = menu.querySelector<HTMLElement>('[data-model="models/codex-perf"]')!;
+    expect(row.getAttribute('data-agy-reasoning-row')).toBe('1');
+
+    menu.setAttribute('data-state', 'closed');
+    await vi.waitFor(() => expect(menu.querySelector('.agy-reasoning-value')).toBeNull());
+    expect(row.hasAttribute('data-agy-reasoning-row')).toBe(false);
+  });
+
+  it('narrows document.body MutationObserver options (no characterData/style) and ignores Powertools, markdown, composer, and self-injected effort mutations', async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <button type="button" data-testid="model-selector-trigger" data-model-label="Codex Opt">
+          <span class="whitespace-nowrap">Codex Opt</span>
+        </button>
+        <div data-agy-powertools-root="true"><div class="pt-tip-pop"></div></div>
+        <div data-markdown-root="true"></div>
+        <div data-testid="planner-response-text"></div>
+        <div contenteditable="true"></div>
+      </body></html>`,
+      { url: 'http://127.0.0.1:54321/', runScripts: 'outside-only', pretendToBeVisual: true },
+    );
+    openWindows.push(dom);
+    await new Promise<void>((done) => dom.window.addEventListener('DOMContentLoaded', () => done(), { once: true }));
+    const recorded: { isBody: boolean; options?: MutationObserverInit }[] = [];
+    const realObs = dom.window.MutationObserver.prototype.observe;
+    dom.window.MutationObserver.prototype.observe = function (target: Node, options?: MutationObserverInit) {
+      recorded.push({ isBody: target === dom.window.document.body, options });
+      return realObs.call(this, target, options);
+    };
+    const rafSpy = vi.fn((cb: FrameRequestCallback) => dom.window.setTimeout(() => cb(Date.now()), 0));
+    dom.window.requestAnimationFrame = rafSpy as unknown as typeof dom.window.requestAnimationFrame;
+    const codex = { ...model, name: 'models/codex-opt', displayName: 'Codex Opt', externalModelName: 'codex-opt', reasoningEffort: 'low' };
+    Object.assign(dom.getInternalVMContext(), {
+      exports: {},
+      require: (id: string) => {
+        if (id !== 'electron') throw new Error(`Unexpected dep ${id}`);
+        return { ipcRenderer: { invoke: vi.fn().mockResolvedValue([codex]) } };
+      },
+    });
+    runInContext(preload, dom.getInternalVMContext());
+    dom.window.dispatchEvent(new dom.window.Event('DOMContentLoaded'));
+    await vi.waitFor(() => {
+      expect(dom.window.document.querySelector('.agy-trigger-effort')?.textContent).toBe(' Low');
+    });
+
+    const bodyObs = recorded.find((entry) => entry.isBody);
+    expect(bodyObs).toBeDefined();
+    expect(bodyObs!.options?.characterData).not.toBe(true);
+    expect(bodyObs!.options?.attributeFilter).not.toContain('style');
+    expect(bodyObs!.options?.attributeFilter).not.toContain('class');
+    expect(bodyObs!.options?.attributeFilter).toEqual(
+      expect.arrayContaining(['hidden', 'aria-hidden', 'data-state', 'data-model-label']),
+    );
+
+    // Wait a tick for initial setup to settle, then mutate ignored zones + self-injected effort
+    await new Promise((done) => setTimeout(done, 25));
+    rafSpy.mockClear();
+    dom.window.document.querySelector('[data-agy-powertools-root]')!.append(dom.window.document.createElement('span'));
+    dom.window.document.querySelector('[data-markdown-root]')!.append(dom.window.document.createElement('p'));
+    dom.window.document.querySelector('[data-testid="planner-response-text"]')!.append(dom.window.document.createElement('span'));
+    dom.window.document.querySelector('[contenteditable="true"]')!.append(dom.window.document.createElement('span'));
+    // Re-appending a .agy-trigger-effort span inside trigger must be ignored (no self-trigger loop)
+    const triggerSpan = dom.window.document.querySelector('[data-testid="model-selector-trigger"] > span')!;
+    const existingEffort = triggerSpan.querySelector('.agy-trigger-effort')!;
+    existingEffort.remove();
+    triggerSpan.append(existingEffort);
+    await new Promise((done) => setTimeout(done, 25));
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips 30s background fleet quota polling when document.hidden is true and catches up on visibilitychange', async () => {
+    const dom = new JSDOM(
+      '<!doctype html><html><head></head><body><section id="settings"><h2>Models &amp; Usage</h2></section></body></html>',
+      { url: 'http://127.0.0.1:54321/settings', runScripts: 'outside-only', pretendToBeVisual: true },
+    );
+    openWindows.push(dom);
+    await new Promise<void>((done) => dom.window.addEventListener('DOMContentLoaded', () => done(), { once: true }));
+
+    let hidden = false;
+    let fakeNow = 1_000_000;
+    const intervals: (() => void)[] = [];
+    Object.defineProperty(dom.window.document, 'hidden', { configurable: true, get: () => hidden });
+    dom.window.Date.now = () => fakeNow;
+    dom.window.setInterval = ((cb: () => void) => {
+      intervals.push(cb);
+      return intervals.length;
+    }) as unknown as typeof dom.window.setInterval;
+
+    const fleetModel = pool('models/hidden-fleet', 'acct-1');
+    const invoke = vi.fn((channel: string) => {
+      if (channel === 'storage:get-custom-models') return Promise.resolve([fleetModel]);
+      if (channel === 'storage:get-provider-presets') return Promise.resolve(presets);
+      if (channel === 'storage:google-pool-status') return Promise.resolve({ success: true, accounts: [] });
+      if (channel === 'storage:google-test-account') return Promise.resolve({ success: true, quota: { buckets: [] } });
+      return Promise.resolve({ success: true });
+    });
+    Object.assign(dom.getInternalVMContext(), {
+      exports: {},
+      require: (id: string) => {
+        if (id !== 'electron') throw new Error(`Unexpected dep ${id}`);
+        return { ipcRenderer: { invoke } };
+      },
+    });
+    runInContext(preload, dom.getInternalVMContext());
+    dom.window.dispatchEvent(new dom.window.Event('DOMContentLoaded'));
+
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('storage:google-test-account', {
+        modelName: 'models/hidden-fleet',
+        accountId: 'acct-1',
+      }),
+    );
+    expect(intervals.length).toBeGreaterThanOrEqual(1);
+    invoke.mockClear();
+
+    // While hidden, firing the 30s interval even past the 120s TTL must NOT poll quotas
+    hidden = true;
+    fakeNow += 125_000;
+    for (const tick of intervals) tick();
+    await settle();
+    expect(invoke.mock.calls.filter(([ch]) => ch === 'storage:google-test-account')).toHaveLength(0);
+
+    // Restoring visibility triggers a single catch-up quota refresh
+    hidden = false;
+    dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await vi.waitFor(() =>
+      expect(invoke.mock.calls.filter(([ch]) => ch === 'storage:google-test-account')).toHaveLength(1),
+    );
+  });
+
+  it('capitalizes headings, sorts active groups first, renders role/effort pills, and persists config, disabled, and group-collapse toggles', async () => {
+    const disabledOpenAi = {
+      ...model,
+      name: 'models/gpt-4o',
+      displayName: 'GPT-4o',
+      provider: 'openai',
+      apiUrl: 'https://api.openai.com/v1/chat/completions',
+      externalModelName: 'gpt-4o',
+      enabled: false,
+    };
+    const disabledOllama = {
+      ...model,
+      name: 'models/llama3',
+      displayName: 'Llama 3',
+      provider: 'ollama',
+      apiUrl: 'http://localhost:11434/v1/chat/completions',
+      externalModelName: 'llama3',
+      enabled: false,
+    };
+    const activeCustom = {
+      ...model,
+      name: 'models/cockpit-gpt-6.2-astra',
+      displayName: 'Codex 6.2 Astra',
+      provider: 'custom',
+      apiFormat: 'openai',
+      apiUrl: 'http://localhost:57756/v1',
+      externalModelName: 'gpt-6.2-astra',
+      reasoningEffort: 'high',
+      nativeRoles: ['orchestrator', 'executor'],
+      enabled: true,
+    };
+    const unknownProvider = {
+      ...model,
+      name: 'models/custom-gateway',
+      displayName: 'Gateway Alpha',
+      provider: 'my-gateway',
+      apiUrl: 'https://gw.example/v1',
+      externalModelName: 'alpha-1',
+      enabled: false,
+    };
+
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [
+      disabledOpenAi,
+      disabledOllama,
+      activeCustom,
+      unknownProvider,
+    ]);
+
+    // 1. Capitalized update title and provider group headings
+    const updateCard = f.document.querySelector('#agy-custom-models-section .agy-update-card')!;
+    expect(updateCard.querySelector('.agy-row-name')?.textContent).toBe('Antigravity Add Model');
+    expect(updateCard.textContent).toContain('vahapogut/antigravity-add-model');
+
+    const groupNames = Array.from(
+      f.document.querySelectorAll('#agy-custom-models-content .agy-group-name'),
+    ).map((el) => el.textContent);
+    expect(groupNames).toEqual(['Custom Endpoint', 'OpenAI', 'Ollama', 'My Gateway']);
+
+    // Active custom row preserves exact .agy-row-title contract and shows crisp effort + role pills
+    const activeRow = f.document.querySelector<HTMLElement>('[data-model-name="models/cockpit-gpt-6.2-astra"]')!;
+    expect(activeRow.querySelector('.agy-row-title .agy-row-dot')).toBeNull();
+    expect(activeRow.querySelector('.agy-row-title strong')).toBeNull();
+    expect(activeRow.querySelector('.agy-row-meta')?.textContent).toContain('Enabled');
+    expect(activeRow.querySelector('.agy-row-meta')?.textContent).toContain('Effort: High');
+    expect(activeRow.querySelector('.agy-row-meta')?.textContent).toContain('Orchestrator');
+    expect(activeRow.querySelector('.agy-row-meta')?.textContent).toContain('Executor');
+
+    // 2. Native role="switch" toggles for Configuration tools and Show disabled models
+    const configSwitch = f.document.getElementById('agy-toggle-config') as HTMLButtonElement;
+    const disabledSwitch = f.document.getElementById('agy-toggle-disabled') as HTMLButtonElement;
+    expect(configSwitch?.getAttribute('role')).toBe('switch');
+    expect(configSwitch?.getAttribute('aria-checked')).toBe('true');
+    expect(disabledSwitch?.getAttribute('role')).toBe('switch');
+    expect(disabledSwitch?.getAttribute('aria-checked')).toBe('true');
+
+    const configPanel = f.document.getElementById('agy-config-tools-panel') as HTMLElement;
+    expect(configPanel.hidden).toBe(false);
+    configSwitch.click();
+    await settle();
+    expect(configSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(configPanel.hidden).toBe(true);
+    expect(f.document.getElementById('agy-custom-models-section')?.dataset.configOpen).toBe('false');
+    expect(activeRow.querySelector<HTMLElement>('.agy-row-secondary')?.hidden).toBe(true);
+    expect(f.document.querySelector<HTMLElement>('.agy-group-actions')?.hidden).toBe(true);
+
+    // Toggle Show disabled models OFF -> only the active Custom Endpoint group remains visible
+    disabledSwitch.click();
+    await settle();
+    expect(disabledSwitch.getAttribute('aria-checked')).toBe('false');
+    const visibleGroupNames = Array.from(
+      f.document.querySelectorAll('#agy-custom-models-content .agy-group-name'),
+    ).map((el) => el.textContent);
+    expect(visibleGroupNames).toEqual(['Custom Endpoint']);
+    expect(f.document.getElementById('agy-toggle-disabled-desc')?.textContent).toContain('3 hidden');
+
+    // Persisted preferences survive a settings pane replacement/remount
+    const rawPrefs = f.dom.window.localStorage.getItem('agy_custom_models_ui_prefs_v1');
+    expect(rawPrefs).toBeTruthy();
+    const section = f.document.getElementById('settings')!;
+    section.innerHTML = '<h2>Models &amp; Usage</h2>';
+    await vi.waitFor(() => {
+      const remountedConfig = f.document.getElementById('agy-toggle-config');
+      const remountedDisabled = f.document.getElementById('agy-toggle-disabled');
+      expect(remountedConfig?.getAttribute('aria-checked')).toBe('false');
+      expect(remountedDisabled?.getAttribute('aria-checked')).toBe('false');
+    });
+    expect(f.document.querySelectorAll('#agy-custom-models-content .agy-group-name')).toHaveLength(1);
+
+    // 3. Group collapse toggle collapses card and persists
+    const groupToggle = f.document.querySelector<HTMLButtonElement>('#agy-custom-models-content .agy-group-toggle')!;
+    const groupCard = f.document.querySelector<HTMLElement>('#agy-custom-models-content .agy-group-card')!;
+    expect(groupToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(groupCard.id).toBeTruthy();
+    expect(groupToggle.getAttribute('aria-controls')).toBe(groupCard.id);
+    expect(groupCard.hidden).toBe(false);
+    groupToggle.click();
+    await settle();
+    expect(groupToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(groupCard.hidden).toBe(true);
+    groupToggle.click();
+    await settle();
+    expect(groupToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(groupCard.hidden).toBe(false);
+
+    // Re-enable disabled models switch and verify all groups return
+    f.document.getElementById('agy-toggle-disabled')!.click();
+    await settle();
+    expect(f.document.querySelectorAll('#agy-custom-models-content .agy-group-name')).toHaveLength(4);
+  });
+
+  it('shows disabled empty state when all models are disabled and show-disabled is toggled off, and restores via Show all models', async () => {
+    const disabledOpenAi = {
+      ...model,
+      name: 'models/gpt-4o',
+      displayName: 'GPT-4o',
+      provider: 'openai',
+      apiUrl: 'https://api.openai.com/v1/chat/completions',
+      externalModelName: 'gpt-4o',
+      enabled: false,
+    };
+    const disabledAnthropic = {
+      ...model,
+      name: 'models/claude-3-5-sonnet-latest',
+      displayName: 'Claude 3.5 Sonnet',
+      provider: 'anthropic',
+      apiUrl: 'https://api.anthropic.com/v1/messages',
+      externalModelName: 'claude-3-5-sonnet-latest',
+      enabled: false,
+    };
+
+    const f = await fixture('<section id="settings"><h2>Models &amp; Usage</h2></section>', [
+      disabledOpenAi,
+      disabledAnthropic,
+    ]);
+
+    const disabledSwitch = f.document.getElementById('agy-toggle-disabled') as HTMLButtonElement;
+    disabledSwitch.click();
+    await settle();
+
+    const emptyState = f.document.getElementById('agy-disabled-empty-state');
+    expect(emptyState).not.toBeNull();
+    expect(emptyState?.textContent).toContain('2 disabled models hidden.');
+    expect(f.document.querySelectorAll('#agy-custom-models-content .agy-group-name')).toHaveLength(0);
+
+    const showAllBtn = Array.from(emptyState?.querySelectorAll('button') || []).find(
+      (btn) => btn.textContent === 'Show all models',
+    );
+    expect(showAllBtn).toBeTruthy();
+    showAllBtn!.click();
+    await settle();
+
+    expect(disabledSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(f.document.getElementById('agy-disabled-empty-state')).toBeNull();
+    expect(f.document.querySelectorAll('#agy-custom-models-content .agy-group-name')).toHaveLength(2);
   });
 });
