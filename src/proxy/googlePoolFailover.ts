@@ -261,11 +261,13 @@ export async function attemptGooglePoolFailover(
                 const chunks: Buffer[] = [];
                 let size = 0;
                 upstream.on('data', (chunk: Buffer) => {
+                  if (settled) return;
                   size += chunk.length;
                   if (size > ERROR_LIMIT) fail();
                   else chunks.push(chunk);
                 });
                 upstream.once('end', () => {
+                  if (settled || unavailable()) return;
                   const text = Buffer.concat(chunks).toString('utf8');
                   const limited = isGoogleQuotaFailure(status, text);
                   const limit = limited ? classifyGoogleRateLimit(text, upstream.headers['retry-after']) : undefined;
@@ -281,12 +283,23 @@ export async function attemptGooglePoolFailover(
               }
               const success = () => finish(true, { status, latencyMs: Date.now() - started });
               if (nativeSubagent) {
-                void forwardNativeGeneration(
-                  upstream,
-                  res,
-                  nativeSubagent,
-                  target.pathname.includes('streamGenerateContent') || target.searchParams.get('alt') === 'sse',
-                ).then(success, fail);
+                void (async () => {
+                  try {
+                    const forwarded: unknown = await forwardNativeGeneration(
+                      upstream,
+                      res,
+                      nativeSubagent,
+                      target.pathname.includes('streamGenerateContent') || target.searchParams.get('alt') === 'sse',
+                    );
+                    if (forwarded === false) {
+                      finish(true, { status: 502, cancelled: !!unavailable() });
+                    } else {
+                      success();
+                    }
+                  } catch {
+                    fail();
+                  }
+                })();
               } else {
                 upstream.once('end', success);
                 res.writeHead(status, options.forwardingHeaders(upstream.headers));

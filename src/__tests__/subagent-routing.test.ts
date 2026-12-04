@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SubagentRoutingBridge, SubagentRoutingError } from '../proxy/subagentRouting';
+import { SubagentRoutingBridge, SubagentRoutingError, type PreparedSubagentRequest } from '../proxy/subagentRouting';
 import type { GeminiBody } from '../proxy/requestOptions';
 import { translateRequest } from '../proxy/registry';
 
@@ -66,7 +66,8 @@ describe('subagent routing at the common Gemini boundary', () => {
     const bridge = new SubagentRoutingBridge();
     const a = spawn(bridge, ['custom-a'], 'parent-a');
     const b = spawn(bridge, ['custom-b'], 'parent-b');
-    expect(call(a).id).toMatch(/^subagent_[0-9a-f]{32}$/);
+    expect(call(a).id).toMatch(/^subagent_[0-9a-f]{28}$/);
+    expect(call(a).id!.length).toBeLessThanOrEqual(40);
     expect(call(a).id).not.toEqual(call(b).id);
     expect(call(a).args.Subagents[0].Model).toBe('inherit');
     expect(bridge.prepareRequest(child(prompt(a), 'child-a'), resolve).modelName).toBe('custom-a');
@@ -672,6 +673,91 @@ describe('subagent routing at the common Gemini boundary', () => {
     it('does not let the incoming model override an explicit subagent model', () => {
       const { bridge, rewritten } = inheritedChild('custom-a', 'custom-c');
       expect(bridge.prepareRequest(child(prompt(rewritten)), resolve, 'custom-b').modelName).toBe('custom-c');
+    });
+  });
+
+  describe('parity fixes: snapshot scanner, LRU touch, lowercase schema & PreparedSubagentRequest', () => {
+    it('strips historical JSON snapshots even after stray { braces, unbalanced quotes, or nested inside non-JSON blocks', () => {
+      const bridge = new SubagentRoutingBridge();
+      const emitted = spawn(bridge, ['custom-a', 'custom-b']);
+      const snap1 = JSON.stringify({ spec: { initialPrompt: prompt(emitted, 0) } });
+      const snap2 = JSON.stringify({ initialPrompt: prompt(emitted, 1) });
+      const prose = [
+        'Earlier code had a stray { brace and an unbalanced "quote in prose',
+        `function demo() { const state = ${snap1}; return state; }`,
+        `Unclosed { before ${snap2}`,
+      ].join('\n');
+      const prepared: PreparedSubagentRequest = bridge.prepareRequest(child(prose, 'parent'), resolve);
+      expect(prepared.modelName).toBeUndefined();
+      expect(prepared.body.contents![0].parts![0].text).not.toContain('antigravity-subagent-route:');
+      expect(prepared.body.contents![0].parts![0].text).toContain('Task 0');
+      expect(prepared.body.contents![0].parts![0].text).toContain('Task 1');
+    });
+
+    it('uses true LRU eviction order so touching an older child survives eviction of an idle newer one', () => {
+      const bridge = new SubagentRoutingBridge({ maxEntries: 2 });
+      const first = spawn(bridge, ['custom-a'], 'p1');
+      const second = spawn(bridge, ['custom-b'], 'p2');
+      bridge.prepareRequest(child(prompt(first), 'child-1'), resolve);
+      bridge.prepareRequest(child(prompt(second), 'child-2'), resolve);
+      // Touch child-1 so child-2 becomes the least recently used entry.
+      expect(bridge.prepareRequest(child('Follow-up 1', 'child-1'), resolve).modelName).toBe('custom-a');
+      const third = spawn(bridge, ['custom-c'], 'p3');
+      bridge.prepareRequest(child(prompt(third), 'child-3'), resolve);
+      // child-1 must still be active; child-2 was evicted.
+      expect(bridge.prepareRequest(child('Follow-up 2', 'child-1'), resolve).modelName).toBe('custom-a');
+      expect(() => bridge.prepareRequest(child('Follow-up', 'child-2'), resolve)).toThrow(/expired/);
+    });
+
+    it('preserves lowercase model/prompt schema keys without injecting Model or Prompt', () => {
+      const bridge = new SubagentRoutingBridge();
+      const context = bridge.prepareRequest(parent('parent'), resolve).context;
+      const lowerBatched = {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'invoke_subagent',
+                args: {
+                  subagents: [
+                    { model: 'custom-a', prompt: 'Lower batched task' },
+                    { prompt: 'Inherited lowercase task' },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      };
+      context.modelName = 'custom-b';
+      const rewritten = bridge.rewriteCandidate(lowerBatched, context, resolve);
+      const sub0 = rewritten.content.parts[0].functionCall.args.subagents[0] as Record<string, unknown>;
+      const sub1 = rewritten.content.parts[0].functionCall.args.subagents[1] as Record<string, unknown>;
+      expect(sub0.model).toBe('inherit');
+      expect(sub0).not.toHaveProperty('Model');
+      expect(sub0).not.toHaveProperty('Prompt');
+      expect(typeof sub0.prompt).toBe('string');
+      expect(sub1.model).toBe('inherit');
+      expect(sub1).not.toHaveProperty('Model');
+      expect(sub1).not.toHaveProperty('Prompt');
+
+      const childPrepared = bridge.prepareRequest(child(String(sub0.prompt), 'child-lower'), resolve);
+      expect(childPrepared.modelName).toBe('custom-a');
+      expect(childPrepared.body.contents![0].parts![0].text).toBe('Lower batched task');
+
+      const replay = bridge.prepareRequest(
+        {
+          ...parent('parent'),
+          contents: [...parent().contents!, rewritten.content],
+        },
+        resolve,
+      );
+      const restoredCall = replay.body.contents![1].parts![0].functionCall as {
+        args: { subagents: Record<string, unknown>[] };
+      };
+      expect(restoredCall.args.subagents[0]).toEqual({ model: 'custom-a', prompt: 'Lower batched task' });
+      expect(restoredCall.args.subagents[1]).toEqual({ prompt: 'Inherited lowercase task' });
     });
   });
 });

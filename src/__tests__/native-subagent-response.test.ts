@@ -78,7 +78,7 @@ describe('native subagent response transport', () => {
       'x-request-id': 'preserve',
     });
     const downstream = new Response();
-    await forwardNativeGeneration(upstream, response(downstream), routing(), true);
+    expect(await forwardNativeGeneration(upstream, response(downstream), routing(), true)).toBe(true);
     const result = JSON.parse(downstream.body);
     expect(result.response.candidates[0].content.parts[0].functionCall.args.Subagents[0].Model).toBe('inherit');
     expect(result.traceId).toBe('trace-preserved');
@@ -128,12 +128,14 @@ describe('native subagent response transport', () => {
 
   it.each(['gzip', 'unsupported'])('reports broken or unsupported %s bodies as explicit502', async (encoding) => {
     const downstream = new Response();
-    await forwardNativeGeneration(
-      incoming(Readable.from(['invalid compression']), 'application/json', encoding),
-      response(downstream),
-      routing(),
-      false,
-    );
+    expect(
+      await forwardNativeGeneration(
+        incoming(Readable.from(['invalid compression']), 'application/json', encoding),
+        response(downstream),
+        routing(),
+        false,
+      ),
+    ).toBe(false);
     expect(downstream.statusCode).toBe(502);
     expect(JSON.parse(downstream.body).error.code).toBe(502);
   });
@@ -178,7 +180,7 @@ describe('native subagent response transport', () => {
     source.write(': ready\n\n');
     await new Promise<void>((resolve) => setImmediate(resolve));
     source.destroy(new Error('upstream socket aborted'));
-    await forwarding;
+    expect(await forwarding).toBe(false);
     expect(downstream.body).toContain('event: error');
     expect(downstream.writableEnded).toBe(true);
     expect(downstream.listenerCount('close')).toBe(0);
@@ -224,7 +226,7 @@ describe('native subagent response transport', () => {
     const upstream = incoming(Readable.from([]), 'application/json');
     upstream.statusCode = 204;
     const downstream = new Response();
-    await forwardNativeGeneration(upstream, response(downstream), routing(), false);
+    expect(await forwardNativeGeneration(upstream, response(downstream), routing(), false)).toBe(true);
     expect(downstream.statusCode).toBe(204);
     expect(downstream.body).toBe('');
   });

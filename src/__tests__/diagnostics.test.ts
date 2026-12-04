@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { beginDiagnosticRequest, clearDiagnostics, getDiagnostics } from '../diagnostics';
+import {
+  beginDiagnosticRequest,
+  clearDiagnostics,
+  getDiagnostics,
+  latestMeasuredUsageForConversation,
+  recordRequest,
+} from '../diagnostics';
 
 beforeEach(clearDiagnostics);
 describe('bounded proxy diagnostics', () => {
@@ -102,5 +108,85 @@ describe('bounded proxy diagnostics', () => {
     expect(getDiagnostics()).toMatchObject({ active: 1, requests: [] });
     request.finish({ outcome: 'cancelled' });
     expect(getDiagnostics()).toMatchObject({ active: 0, requests: [] });
+  });
+
+  it('tracks thoughtTokens, prompt_cache_hit_tokens, headerLatencyMs, conversationId, and latestMeasuredUsageForConversation', () => {
+    const openaiReq = beginDiagnosticRequest({
+      model: 'models/ds',
+      provider: 'deepseek',
+      stream: false,
+      conversationId: 'conv-123',
+    });
+    openaiReq.observe(
+      {
+        usage: {
+          prompt_tokens: 150,
+          completion_tokens: 45,
+          prompt_cache_hit_tokens: 90,
+          completion_tokens_details: { reasoning_tokens: 20 },
+        },
+      },
+      'openai',
+    );
+    openaiReq.finish({ outcome: 'succeeded', status: 200, headerLatencyMs: 85 });
+
+    const googleReq = beginDiagnosticRequest({
+      model: 'models/gem',
+      provider: 'google',
+      stream: true,
+      conversationId: 'conv-456',
+    });
+    googleReq.observe(
+      {
+        usageMetadata: {
+          promptTokenCount: 200,
+          candidatesTokenCount: 60,
+          cachedContentTokenCount: 50,
+          thoughtsTokenCount: 30,
+        },
+      },
+      'google',
+    );
+    googleReq.finish({ outcome: 'succeeded', status: 200, headerLatencyMs: 120 });
+
+    const failedReq = beginDiagnosticRequest({
+      model: 'models/ds-new',
+      provider: 'deepseek',
+      stream: false,
+      conversationId: 'conv-123',
+    });
+    failedReq.observe({ usage: { prompt_tokens: 999 } }, 'openai');
+    failedReq.finish({ outcome: 'failed', status: 502 });
+
+    recordRequest({
+      model: 'models/probe',
+      provider: 'openai',
+      stream: false,
+      kind: 'generation-test',
+      outcome: 'succeeded',
+      status: 200,
+      latencyMs: 40,
+      headerLatencyMs: 35,
+      conversationId: 'conv-123',
+      inputTokens: 10,
+      outputTokens: 2,
+    });
+
+    expect(latestMeasuredUsageForConversation('conv-123')).toMatchObject({
+      inputTokens: 150,
+      outputTokens: 45,
+      cachedTokens: 90,
+      thoughtTokens: 20,
+      model: 'models/ds',
+    });
+    expect(latestMeasuredUsageForConversation('conv-456')).toMatchObject({
+      inputTokens: 200,
+      outputTokens: 60,
+      cachedTokens: 50,
+      thoughtTokens: 30,
+      model: 'models/gem',
+    });
+    expect(latestMeasuredUsageForConversation('missing')).toBeUndefined();
+    expect(getDiagnostics().requests.find((r) => r.model === 'models/ds')?.headerLatencyMs).toBe(85);
   });
 });

@@ -47,10 +47,46 @@ export const stateTimestamps: StateTimestamps = {
   reasoning: new Map(),
 };
 
+const MAX_SHARED_STATE_ENTRIES = 1024;
+const STREAM_TTL_MS = 600_000;
+const TOOL_TTL_MS = 1_800_000;
+
+function pruneSharedMap(tsMap: Map<string, number>, target: Map<string, unknown>, ttlMs: number, now: number): void {
+  for (const [key, ts] of tsMap) {
+    if (now - ts > ttlMs) {
+      target.delete(key);
+      tsMap.delete(key);
+    }
+  }
+  while (target.size > MAX_SHARED_STATE_ENTRIES) {
+    const oldest = target.keys().next().value;
+    if (oldest === undefined) break;
+    target.delete(oldest);
+    tsMap.delete(oldest);
+  }
+  while (tsMap.size > MAX_SHARED_STATE_ENTRIES) {
+    const oldest = tsMap.keys().next().value;
+    if (oldest === undefined) break;
+    tsMap.delete(oldest);
+  }
+}
+
+export function pruneExpiredSharedState(now = Date.now()): void {
+  pruneSharedMap(stateTimestamps.streamCtx, activeStreamContexts, STREAM_TTL_MS, now);
+  pruneSharedMap(stateTimestamps.toolCallIds, modelToolCallIds, TOOL_TTL_MS, now);
+  pruneSharedMap(stateTimestamps.translatedCalls, translatedToolCalls, TOOL_TTL_MS, now);
+  pruneSharedMap(stateTimestamps.reasoning, modelReasoningContent, TOOL_TTL_MS, now);
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
 export function touchStateTimestamp(map: Map<string, number>, key: string): void {
-  map.set(key, Date.now());
+  const now = Date.now();
+  map.delete(key);
+  map.set(key, now);
+  if (map.size > MAX_SHARED_STATE_ENTRIES) {
+    pruneExpiredSharedState(now);
+  }
 }
 
 // ─── Periodic Cleanup (managed lifecycle) ─────────────────────────────────
@@ -60,34 +96,7 @@ let cleanupInterval: ReturnType<typeof setInterval> | null = null;
 export function startCleanupInterval(): void {
   if (cleanupInterval) return; // already running
   cleanupInterval = setInterval(() => {
-    const now = Date.now();
-    const STREAM_TTL = 600_000; // 10 minutes for active stream contexts
-    const TOOL_TTL = 1_800_000; // 30 minutes for tool call IDs & reasoning
-
-    for (const [key, ts] of stateTimestamps.streamCtx) {
-      if (now - ts > STREAM_TTL) {
-        activeStreamContexts.delete(key);
-        stateTimestamps.streamCtx.delete(key);
-      }
-    }
-    for (const [key, ts] of stateTimestamps.toolCallIds) {
-      if (now - ts > TOOL_TTL) {
-        modelToolCallIds.delete(key);
-        stateTimestamps.toolCallIds.delete(key);
-      }
-    }
-    for (const [key, ts] of stateTimestamps.translatedCalls) {
-      if (now - ts > TOOL_TTL) {
-        translatedToolCalls.delete(key);
-        stateTimestamps.translatedCalls.delete(key);
-      }
-    }
-    for (const [key, ts] of stateTimestamps.reasoning) {
-      if (now - ts > TOOL_TTL) {
-        modelReasoningContent.delete(key);
-        stateTimestamps.reasoning.delete(key);
-      }
-    }
+    pruneExpiredSharedState();
   }, 300_000);
   // Importing translator/model-management helpers must not keep a CLI process alive.
   cleanupInterval.unref?.();
@@ -98,6 +107,7 @@ export function stopCleanupInterval(): void {
     clearInterval(cleanupInterval);
     cleanupInterval = null;
   }
+  pruneExpiredSharedState();
 }
 
 // Auto-start for backward compatibility (will be replaced by proxy.ts lifecycle)

@@ -58,4 +58,15 @@ describe('configured subagent model selection', () => {
     disabled.enabled = true;
     expect(resolveConfiguredSubagentModel(models, disabled.name)).toBe(disabled);
   });
+
+  it('fails closed on disabled exact model.name without falling through Tier-3 lastSegment and uses full list for catalogModelSlug', () => {
+    const disabled = { ...model('models/shared-tail', false), displayName: 'Disabled', externalModelName: 'shared-ext' };
+    const enabledTail = { ...model('models/team/shared-tail', true), displayName: 'Enabled Tail', externalModelName: 'shared-ext' };
+    const models = [disabled, enabledTail];
+    expect(resolveConfiguredSubagentModel(models, 'models/shared-tail')).toBeUndefined();
+    expect(resolveConfiguredSubagentModel(models, 'custom-shared-ext')).toBeUndefined();
+    expect(resolveConfiguredSubagentModel(models, localModelSlug(enabledTail))).toBe(enabledTail);
+    expect(resolveConfiguredSubagentModel(models, '')).toBeUndefined();
+    expect(resolveConfiguredSubagentModel(models, 'models/')).toBeUndefined();
+  });
 });

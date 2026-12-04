@@ -2,6 +2,7 @@
 import * as openai from './translators/openai';
 import * as anthropic from './translators/anthropic';
 import * as google from './translators/google';
+import * as ollama from './translators/ollama';
 import { ApiFormat, isOpencodeEndpoint, OPENCODE_USER_AGENT, resolveApiFormat } from '../providers';
 import type { ToolSchemas } from './translators/utils';
 import { normalizeArtifactCandidate, normalizeArtifactResponse, type ArtifactContext } from './artifactMetadata';
@@ -16,7 +17,9 @@ export interface ProviderHeaders {
 
 export function getTranslator(provider: string, apiFormat?: ApiFormat): TranslatorModule {
   const format = resolveApiFormat(provider, apiFormat);
-  return format === 'google' ? google : format === 'anthropic' ? anthropic : openai;
+  if (format === 'google') return google;
+  if (format === 'anthropic') return anthropic;
+  return provider === 'ollama' ? ollama : openai;
 }
 
 export function translateRequest(
@@ -71,7 +74,10 @@ export function translateStreamChunk(
 }
 
 export function getProviderHeaders(provider: string, apiKey = '', apiFormat?: ApiFormat, apiUrl = ''): ProviderHeaders {
-  const headers: ProviderHeaders = { 'Content-Type': 'application/json' };
+  const headers: ProviderHeaders = {
+    'Content-Type': 'application/json',
+    'Accept-Encoding': 'gzip, deflate, br',
+  };
   const format = resolveApiFormat(provider, apiFormat);
   const opencode = isOpencodeEndpoint(apiUrl, provider);
   if (format === 'anthropic') headers['anthropic-version'] = '2023-06-01';
@@ -103,6 +109,8 @@ export function getProviderUrl(
 ): string {
   if (typeof translator?.getGoogleApiUrl === 'function')
     return translator.getGoogleApiUrl(baseUrl, modelName, isStream);
+  if (typeof translator?.getOllamaApiUrl === 'function')
+    return translator.getOllamaApiUrl(baseUrl);
   const url = new URL(baseUrl);
   let pathname = url.pathname.replace(/\/+$/, '');
   const anthropicFormat = translator === anthropic;

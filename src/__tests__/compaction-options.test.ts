@@ -2,7 +2,13 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { CustomModel } from '../proxy';
-import { applyRequestOptions, type GeminiBody, isAntigravityCompactionRequest } from '../proxy/requestOptions';
+import {
+  applyRequestOptions,
+  type GeminiBody,
+  isAntigravityCompactionRequest,
+  trimContext,
+} from '../proxy/requestOptions';
+import * as requestOptions from '../proxy/requestOptions';
 import { runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
 import { stopCleanupInterval } from '../proxy/shared';
 import { validateCustomModel } from '../schemaValidator';
@@ -151,6 +157,7 @@ describe('compaction provider options', () => {
       expect(applyRequestOptions({}, config, 'openai', true, effort)).toEqual({
         reasoning_effort: effort,
         stream: true,
+        stream_options: { include_usage: true },
         output_config: { format: { type: 'json' } },
       });
       expect(JSON.stringify(config)).toBe(snapshot);
@@ -253,6 +260,128 @@ describe('compaction provider options', () => {
     expect(applyRequestOptions({}, { ...gateway, gateway: false }, 'google', false, 'none')).toEqual({
       generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
     });
+  });
+
+  it('applies model.reasoningEffort across OpenAI (maps max/ultra), OpenRouter, Anthropic (budget & adaptive, stripping top_p/top_k), and Google (preserving includeThoughts & prefixed gemini-3-pro)', () => {
+    // OpenAI: max/ultra mapped cleanly (no HTTP 400), no conflicting max_tokens/max_completion_tokens
+    const oaMax = applyRequestOptions(
+      { max_tokens: 4000, max_completion_tokens: 4000 },
+      model({ externalModelName: 'gpt-5', reasoningEffort: 'max', extraBody: { reasoning: { effort: 'low' } } }),
+      'openai',
+      true,
+    );
+    expect(oaMax.reasoning_effort).toBe('xhigh');
+    expect(oaMax.reasoning).toBeUndefined();
+    expect(oaMax.max_tokens).toBeUndefined();
+    expect(oaMax.max_completion_tokens).toBe(4000);
+    expect(oaMax.stream_options).toEqual({ include_usage: true });
+
+    const o3Ultra = applyRequestOptions(
+      { max_completion_tokens: 4000 },
+      model({ externalModelName: 'openai/o3-mini', reasoningEffort: 'ultra' }),
+      'openai',
+      false,
+    );
+    expect(o3Ultra.reasoning_effort).toBe('high');
+
+    // OpenRouter unified reasoning
+    const orMax = applyRequestOptions(
+      {},
+      model({ provider: 'openrouter', reasoningEffort: 'max', extraBody: { reasoning_effort: 'low', reasoning: { exclude: true } } }),
+      'openai',
+      false,
+    );
+    expect(orMax.reasoning).toEqual({ effort: 'xhigh', enabled: true, exclude: true });
+    expect(orMax.reasoning_effort).toBeUndefined();
+
+    // Anthropic thinkingBudget strips temperature, top_p, AND top_k
+    const anthBudget = applyRequestOptions(
+      { max_tokens: 8000, temperature: 0.7, top_p: 0.9, top_k: 40 },
+      model({ provider: 'anthropic', externalModelName: 'claude-3-7-sonnet', thinkingBudget: 2048, reasoningEffort: undefined }),
+      'anthropic',
+      false,
+    );
+    expect(anthBudget).toEqual({ max_tokens: 8000, stream: false, thinking: { type: 'enabled', budget_tokens: 2048 } });
+
+    // Anthropic reasoningEffort (non-adaptive) clamps 1024 <= budget_tokens < max_tokens and strips temp/top_p/top_k
+    const anthEffort = applyRequestOptions(
+      { max_tokens: 4096, temperature: 0.5, top_p: 0.9, top_k: 20 },
+      model({ provider: 'anthropic', externalModelName: 'claude-opus-4-5', reasoningEffort: 'xhigh' }),
+      'anthropic',
+      false,
+    );
+    expect(anthEffort).toEqual({ max_tokens: 4096, stream: false, thinking: { type: 'enabled', budget_tokens: 4095 } });
+
+    // Anthropic adaptive (4.6/4.7)
+    const anthAdaptive = applyRequestOptions(
+      { max_tokens: 8000, temperature: 0.5, top_p: 0.9, top_k: 20 },
+      model({ provider: 'anthropic', externalModelName: 'claude-opus-4-6', reasoningEffort: 'max' }),
+      'anthropic',
+      false,
+    );
+    expect(anthAdaptive).toEqual({
+      max_tokens: 8000,
+      stream: false,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'max' },
+    });
+
+    // Google: deep-merge extraBody.generationConfig, preserve includeThoughts, fix (?:^|\/)gemini-3-pro regex
+    const google3Pro = applyRequestOptions(
+      { generationConfig: { temperature: 0.3, thinkingConfig: { includeThoughts: true } } },
+      model({
+        provider: 'google',
+        externalModelName: 'publishers/google/models/gemini-3-pro',
+        reasoningEffort: 'medium',
+        extraBody: { generationConfig: { topP: 0.9 } },
+      }),
+      'google',
+      false,
+    );
+    expect(google3Pro).toEqual({
+      generationConfig: {
+        temperature: 0.3,
+        topP: 0.9,
+        thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' },
+      },
+    });
+  });
+
+  it('exports estimateRequestTokens over systemInstruction, tools, contents, and fixed image/PDF budgets', () => {
+    const fn = (requestOptions as { estimateRequestTokens?: (b: GeminiBody) => number }).estimateRequestTokens;
+    expect(typeof fn).toBe('function');
+    const small = fn!({
+      systemInstruction: { parts: [{ text: 'System rules' }] },
+      tools: [{ functionDeclarations: [{ name: 'ping' }] }],
+      contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    });
+    expect(small).toBeGreaterThan(0);
+    // Large base64 PDF should use fixed budget rather than raw base64 byte length
+    const withHugePdf = fn!({
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'application/pdf', data: 'A'.repeat(600_000) } }] }],
+    });
+    expect(withHugePdf).toBeLessThan(10_000);
+  });
+
+  it('hardens trimContext against NaN/negative maxOutputTokens and trims oldest tool pairs inside single-prompt agentic loops', () => {
+    const simple: GeminiBody = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] };
+    expect(() => trimContext(simple, 4096, Number.NaN)).toThrow();
+    expect(() => trimContext(simple, 4096, -10)).toThrow();
+
+    const loopBody: GeminiBody = {
+      contents: [
+        { role: 'user', parts: [{ text: 'INITIAL_PROMPT_KEEP' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', id: 'c1', args: { path: 'a.ts' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', id: 'c1', response: { content: 'OLD_BIG_'.repeat(500) } } }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', id: 'c2', args: { path: 'b.ts' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', id: 'c2', response: { content: 'LATEST_SMALL' } } }] },
+      ],
+    };
+    const trimmed = trimContext(loopBody, 300, 0);
+    expect(JSON.stringify(trimmed.contents)).toContain('INITIAL_PROMPT_KEEP');
+    expect(JSON.stringify(trimmed.contents)).not.toContain('OLD_BIG_');
+    expect(JSON.stringify(trimmed.contents)).toContain('LATEST_SMALL');
+    expect(trimmed.contents).toHaveLength(3); // initial user + latest model(call) + latest user(response)
   });
 });
 

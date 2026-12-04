@@ -3,6 +3,7 @@ import type { createModelManager } from './modelManagement';
 import { getDiagnostics, clearDiagnostics, getRecentModelNames } from './diagnostics';
 import * as path from 'node:path';
 import { allocateModelIdentities } from './modelIdentity';
+import { writeCustomModelCatalog, type CatalogSourceModel } from './modelCatalogManifest';
 import { nativeCatalogCapabilities, nativeModelExperiments, type CustomModelConfig } from './proxy/modelUtils';
 import { getContextInformation } from './chatContext';
 
@@ -26,6 +27,15 @@ export function createModelActions(
       let identityError: string | undefined;
       try {
         identities = allocateModelIdentities(path.dirname(manager.store.filename), uniqueModels);
+        try {
+          writeCustomModelCatalog(
+            path.dirname(manager.store.filename),
+            uniqueModels as CatalogSourceModel[],
+            identities,
+          );
+        } catch {
+          // Best-effort catalog manifest sync.
+        }
       } catch (error) {
         // Listing/editing saved providers remains possible when the identity
         // registry is unavailable; native injection must fail closed.

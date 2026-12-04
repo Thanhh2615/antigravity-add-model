@@ -35,6 +35,13 @@ describe('context transcript estimates', () => {
       message('b'.repeat(80)),
     ]);
     const { getChatContextUsage } = await import('../chatContext');
+    expect(await getChatContextUsage(id, root)).toEqual({ conversationId: id, source: 'estimated', currentTokens: 40 });
+  });
+
+  it('estimates multibyte UTF-8 text by byte length divided by 3', async () => {
+    const root = directory();
+    transcript(root, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '中'.repeat(30) }]);
+    const { getChatContextUsage } = await import('../chatContext');
     expect(await getChatContextUsage(id, root)).toEqual({ conversationId: id, source: 'estimated', currentTokens: 30 });
   });
 
@@ -46,8 +53,8 @@ describe('context transcript estimates', () => {
     const before = await getChatContextUsage(id, root);
     fs.appendFileSync(filename, Array.from({ length: 100 }, () => JSON.stringify(message('y'.repeat(2000))) + '\n').join(''));
     const after = await getChatContextUsage(id, root);
-    expect(before.currentTokens).toBe(500000);
-    expect(after.currentTokens).toBe(550000);
+    expect(before.currentTokens).toBe(Math.ceil(2_000_000 / 3));
+    expect(after.currentTokens).toBe(Math.ceil(2_200_000 / 3));
   });
 
   it('resets only on a structured native system checkpoint', async () => {
@@ -59,7 +66,9 @@ describe('context transcript estimates', () => {
       message('y'.repeat(40)),
     ]);
     const { getChatContextUsage } = await import('../chatContext');
-    expect((await getChatContextUsage(id, root)).currentTokens).toBe(Math.ceil((80 + 'Resuming from a compaction'.length) / 4));
+    expect((await getChatContextUsage(id, root)).currentTokens).toBe(
+      Math.ceil(Buffer.byteLength('Resuming from a compaction', 'utf8') / 3 + 80 / 3),
+    );
   });
 
   it('does not substitute a different chat, truncated JSON, or a huge file', async () => {
@@ -101,6 +110,19 @@ describe('context limits and profile isolation', () => {
     expect(findContextModel('Duplicate', models.map((model) => ({ ...model, displayName: 'Duplicate' })))).toBeUndefined();
   });
 
+  it('resolves disambiguated "Base (slug)" labels without weakening ambiguity rejection', async () => {
+    const { findContextModel } = await import('../chatContext');
+    const models = [
+      { name: 'models/opus-a', displayName: 'Claude Opus', externalModelName: 'claude-opus-4-6', contextWindow: 200000 },
+      { name: 'models/opus-b', displayName: 'Claude Opus', externalModelName: 'claude-opus-4-6', contextWindow: 1000000 },
+    ];
+    expect(findContextModel('Claude Opus', models)).toBeUndefined();
+    expect(findContextModel('Claude Opus (opus-a)', models)?.contextWindow).toBe(200000);
+    expect(findContextModel('Claude Opus (opus-b)', models)?.contextWindow).toBe(1000000);
+    expect(findContextModel('Claude Opus (opus-b #2)', models)?.contextWindow).toBe(1000000);
+    expect(findContextModel('Claude Opus (missing)', models)).toBeUndefined();
+  });
+
   it('discovers an exact public limit only after opt-in and never mutates either profile', async () => {
     const root = directory();
     const other = directory();
@@ -132,8 +154,69 @@ describe('context limits and profile isolation', () => {
       store: { filename: path.join(root, 'custom_models.json'), list: () => [{ name: 'models/exact', contextWindow: 42000 }] },
     } as any);
     expect(await actions['storage:get-chat-context-usage']({ conversationId: id, modelName: 'models/exact', discoverLimit: true }))
-      .toMatchObject({ currentTokens: 10, maxTokens: 42000, limitSource: 'configured' });
+      .toMatchObject({ currentTokens: Math.ceil(40 / 3), maxTokens: 42000, limitSource: 'configured' });
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('prefers fresh measured diagnostics usage for matching active model and resolves by title', async () => {
+    const root = directory();
+    transcript(root, [message('x'.repeat(30))]);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
+    db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT)');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(id, 'Unique Task Title');
+    db.close();
+    const measuredSpy = vi.fn(() => ({
+      inputTokens: 42_500,
+      outputTokens: 600,
+      cachedTokens: 30_000,
+      thoughtTokens: 400,
+      model: 'models/opus',
+      timestamp: Date.now(),
+    }));
+    vi.doMock('../diagnostics', async (importOriginal) => {
+      const original = await importOriginal<typeof import('../diagnostics')>();
+      return {
+        ...original,
+        latestMeasuredUsageForConversation: measuredSpy,
+      };
+    });
+    const { getContextInformation } = await import('../chatContext');
+    const models = [
+      { name: 'models/opus', displayName: 'Opus', contextWindow: 200000 },
+      { name: 'models/other', displayName: 'Other', contextWindow: 128000 },
+    ];
+    expect(await getContextInformation({ title: 'Unique Task Title', modelName: 'Opus' }, root, models)).toMatchObject({
+      conversationId: id,
+      source: 'measured',
+      currentTokens: 42_500,
+      maxTokens: 200000,
+      limitSource: 'configured',
+    });
+    expect(measuredSpy).toHaveBeenCalledWith(id);
+    // Different active model falls back to transcript estimate
+    expect(await getContextInformation({ conversationId: id, modelName: 'Other' }, root, models)).toMatchObject({
+      conversationId: id,
+      source: 'estimated',
+      currentTokens: 10,
+      maxTokens: 128000,
+    });
+    // Stale measurement older than transcript updates falls back to transcript estimate
+    measuredSpy.mockReturnValueOnce({
+      inputTokens: 42_500,
+      outputTokens: 600,
+      cachedTokens: 30_000,
+      thoughtTokens: 400,
+      model: 'models/opus',
+      timestamp: Date.now() - 10 * 60_000,
+    });
+    expect(await getContextInformation({ conversationId: id, modelName: 'Opus' }, root, models)).toMatchObject({
+      conversationId: id,
+      source: 'estimated',
+      currentTokens: 10,
+      maxTokens: 200000,
+    });
+    vi.doUnmock('../diagnostics');
   });
 
   it('leaves conflicting public catalog aliases unknown', async () => {

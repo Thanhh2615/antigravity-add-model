@@ -361,5 +361,23 @@ describe('standalone custom model addon', () => {
     ).resolves.toEqual({ success: true });
     saved = (await fixture.invoke('storage:get-custom-models')) as Array<typeof model>;
     expect(saved[0].reasoningEffort).toBeUndefined();
+
+    for (const [name, provider, apiFormat] of [
+      ['models/anthropic-rpc', 'anthropic', 'anthropic'],
+      ['models/google-rpc', 'google', 'google'],
+    ] as const) {
+      await expect(
+        fixture.invoke('storage:save-custom-model', { ...model, name, provider, apiFormat }),
+      ).resolves.toEqual({ success: true });
+      await expect(
+        fixture.invoke(
+          'storage:set-model-reasoning-effort',
+          { name, provider, apiFormat, apiUrl: model.apiUrl, externalModelName: model.externalModelName },
+          'high',
+        ),
+      ).resolves.toEqual({ success: true });
+      const all = (await fixture.invoke('storage:get-custom-models')) as Array<typeof model>;
+      expect(all.find((m) => m.name === name)?.reasoningEffort).toBe('high');
+    }
   });
 });

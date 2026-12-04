@@ -372,3 +372,85 @@ describe('owned Node proxy and management HTTP', () => {
     expect((await request(upstreamPort, '/v1/models')).status).toBe(200);
   });
 });
+
+describe('standaloneService direct handler contracts', () => {
+  it('routes by url.pathname, accepts case-insensitive trimmed content-type, and enforces body read timeout', async () => {
+    let directServer: http.Server | undefined;
+    vi.resetModules();
+    vi.doMock('../proxy', () => ({
+      startProxy: async (opts: { port: number; handleManagement: (req: http.IncomingMessage, res: http.ServerResponse) => boolean }) => {
+        directServer = http.createServer((req, res) => {
+          if (!opts.handleManagement(req, res)) {
+            res.writeHead(404).end();
+          }
+        });
+        servers.push(directServer);
+        await new Promise<void>((resolve) => directServer!.listen(opts.port, '127.0.0.1', resolve));
+        return opts.port;
+      },
+      stopProxy: async () => {
+        if (directServer) {
+          directServer.closeAllConnections();
+          await new Promise<void>((resolve) => directServer!.close(() => resolve()));
+          directServer = undefined;
+        }
+      },
+      loadCustomModels: () => [],
+    }));
+    const { startStandaloneService } = await import('../standaloneService');
+    const port = await unusedPort();
+    const dataDirectory = directory();
+    const directToken = 'e'.repeat(64);
+    const directInstance = randomUUID();
+    const service = await startStandaloneService({
+      port,
+      dataDirectory,
+      token: directToken,
+      instance: directInstance,
+      bodyTimeoutMs: 60,
+    });
+    try {
+      const headers = {
+        Authorization: `Bearer ${directToken}`,
+        Origin: `http://127.0.0.1:${port}`,
+      };
+      expect((await request(port, '/_addon/?view=models', { headers })).status).toBe(200);
+      expect((await request(port, '/_addon/health?probe=1', { headers })).status).toBe(200);
+      expect(
+        (
+          await request(port, '/_addon/rpc?check=1', {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'Application/JSON ; charset=utf-8' },
+            body: JSON.stringify({ channel: 'storage:get-custom-models', args: [] }),
+          })
+        ).status,
+      ).toBe(200);
+
+      const stalled = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/_addon/rpc',
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json', 'Content-Length': '128' },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => (body += chunk));
+            res.on('end', () => resolve({ status: res.statusCode!, text: body }));
+          },
+        );
+        req.setTimeout(1500, () => req.destroy(new Error('client wait timeout')));
+        req.on('error', reject);
+        req.write('{"channel":"storage:get-custom-models"');
+      });
+      expect(stalled.status).toBe(408);
+      expect(JSON.parse(stalled.text).error).toMatch(/timed out/i);
+    } finally {
+      await service.stop();
+      vi.doUnmock('../proxy');
+    }
+  });
+});

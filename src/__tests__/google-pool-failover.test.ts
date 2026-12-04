@@ -7,6 +7,7 @@ import {
   resolveGoogleFailoverPool,
   type PoolFailoverOptions,
 } from '../proxy/googlePoolFailover';
+import * as nativeSubagentResponse from '../proxy/nativeSubagentResponse';
 import { getGooglePoolStatus, resetGoogleAccountState } from '../googleAccounts';
 
 const servers: http.Server[] = [];
@@ -295,5 +296,55 @@ describe('native Google account failover', () => {
     call.request.destroy();
     expect(getGooglePoolStatus().every((account) => account.inFlight === 0)).toBe(true);
     expect(getGooglePoolStatus().filter((account) => account.requests > 0)).toHaveLength(1);
+  });
+
+  it('does not mark standby as succeeded when forwardNativeGeneration returns false', async () => {
+    const spy = vi.spyOn(nativeSubagentResponse, 'forwardNativeGeneration').mockResolvedValueOnce(false as never);
+    try {
+      const upstream = await serve((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end('data: {"candidates":[]}\n\n');
+      });
+      const selected = pool(upstream);
+      selected.googlePool!.preferredAccountId = 'second';
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          void attemptGooglePoolFailover(
+            req,
+            res,
+            Buffer.concat(chunks),
+            { statusCode: 429, headers: {} } as http.IncomingMessage,
+            quotaError,
+            {
+              loadCustomModels: () => [selected],
+              forwardingHeaders: (h) => ({ ...h }),
+              timeoutMs: 1000,
+            },
+            {
+              context: { scope: 'conversation:test', stable: true, requestId: 'req-1' },
+              resolve: () => undefined,
+            },
+          ).then((handled) => {
+            if (!res.writableEnded) {
+              res.writeHead(handled ? 502 : 429);
+              res.end();
+            }
+          });
+        });
+      });
+      servers.push(server);
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const response = await send(origin).response;
+      await text(response);
+      expect(spy).toHaveBeenCalledOnce();
+      const second = getGooglePoolStatus().find((account) => account.id === 'second');
+      expect(second).toMatchObject({ inFlight: 0, succeeded: 0, failed: 1 });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

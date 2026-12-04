@@ -2,8 +2,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    openSync: vi.fn(actual.openSync),
+    writeFileSync: vi.fn(actual.writeFileSync),
+    unlinkSync: vi.fn(actual.unlinkSync),
+  };
+});
 import {
   allocateModelIdentities,
+  getIdentityMemoStats,
   legacyPlaceholderId,
   NATIVE_MODEL_CAPACITY,
   placeholderIndex,
@@ -145,5 +156,96 @@ describe('persistent native model identities', () => {
     expect(placeholderIndex(1650)).toBe(650);
     for (const input of [999, 1651, 1000.5, 'MODEL_PLACEHOLDER_M651', '1000', null])
       expect(placeholderIndex(input)).toBeUndefined();
+  });
+
+  it('memoizes repeated unchanged identity reads without acquiring the lock file, while failing closed on lock or file change', () => {
+    const dir = directory();
+    const list = [model('alpha', 'Alpha'), model('beta', 'Beta')];
+    const before = getIdentityMemoStats();
+
+    const first = allocateModelIdentities(dir, list);
+    const afterFirst = getIdentityMemoStats();
+    expect(afterFirst.misses).toBe(before.misses + 1);
+
+    // Repeated calls with identical models & unchanged metadata file must hit memo without acquiring .lock
+    const second = allocateModelIdentities(dir, list);
+    const third = allocateModelIdentities(dir, list);
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    const afterHits = getIdentityMemoStats();
+    expect(afterHits.misses).toBe(afterFirst.misses);
+    expect(afterHits.hits).toBe(afterFirst.hits + 2);
+
+    // Mutating returned array must not corrupt memoized state
+    second[0].catalogId = 'mutated';
+    expect(allocateModelIdentities(dir, list)[0].catalogId).toBe(first[0].catalogId);
+
+    // Presence of a lockfile must bypass memo and fail closed
+    const lockfile = path.join(dir, 'custom_model_identities.lock');
+    fs.writeFileSync(lockfile, JSON.stringify({ pid: process.pid, token: 'external' }));
+    expect(() => allocateModelIdentities(dir, list)).toThrow('another process');
+    fs.unlinkSync(lockfile);
+
+    // Corrupting the file on disk must invalidate memo and fail closed
+    fs.writeFileSync(path.join(dir, 'custom_model_identities.json'), '{broken');
+    expect(() => allocateModelIdentities(dir, list)).toThrow();
+  });
+
+  it('retries transient EEXIST briefly and cleans up lockfile if writeFileSync throws', () => {
+    const dir = directory();
+    const lockfile = path.join(dir, 'custom_model_identities.lock');
+    let attempts = 0;
+    const openMock = vi.mocked(fs.openSync);
+    const realOpen = openMock.getMockImplementation()!;
+    openMock.mockImplementation((...args) => {
+      if (String(args[0]) === lockfile && attempts++ < 2) {
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      }
+      return realOpen(...args);
+    });
+    try {
+      const allocated = allocateModelIdentities(dir, [model('retry-ok')]);
+      expect(allocated[0].placeholderId).toMatch(/^MODEL_PLACEHOLDER_M\d+$/);
+      expect(fs.existsSync(lockfile)).toBe(false);
+    } finally {
+      openMock.mockImplementation(realOpen);
+    }
+
+    const writeMock = vi.mocked(fs.writeFileSync);
+    const realWrite = writeMock.getMockImplementation()!;
+    writeMock.mockImplementationOnce((...args) => {
+      if (typeof args[0] === 'number') throw new Error('ENOSPC: disk full');
+      return realWrite(...args);
+    });
+    try {
+      expect(() => allocateModelIdentities(dir, [model('disk-full')])).toThrow('ENOSPC');
+      expect(fs.existsSync(lockfile)).toBe(false);
+    } finally {
+      writeMock.mockImplementation(realWrite);
+    }
+  });
+
+  it('retries transient EBUSY/EPERM unlinkSync contention when releasing lockfile', () => {
+    const dir = directory();
+    const lockfile = path.join(dir, 'custom_model_identities.lock');
+    let unlinkFailures = 0;
+    const unlinkMock = vi.mocked(fs.unlinkSync);
+    const realUnlink = unlinkMock.getMockImplementation()!;
+    unlinkMock.mockImplementation((target) => {
+      if (String(target) === lockfile && unlinkFailures < 2) {
+        unlinkFailures += 1;
+        const code = unlinkFailures === 1 ? 'EBUSY' : 'EPERM';
+        throw Object.assign(new Error(`${code}: temporary lock`), { code });
+      }
+      return realUnlink(target);
+    });
+    try {
+      const allocated = allocateModelIdentities(dir, [model('unlink-retry')]);
+      expect(allocated[0].placeholderId).toMatch(/^MODEL_PLACEHOLDER_M\d+$/);
+      expect(unlinkFailures).toBe(2);
+      expect(fs.existsSync(lockfile)).toBe(false);
+    } finally {
+      unlinkMock.mockImplementation(realUnlink);
+    }
   });
 });

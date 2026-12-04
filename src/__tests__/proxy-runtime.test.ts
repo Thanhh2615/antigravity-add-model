@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
+import * as zlib from 'node:zlib';
 import { randomUUID } from 'node:crypto';
 import type { CustomModel } from '../proxy';
 import { buildFallbackChain, getProxyMetrics, runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
@@ -11,7 +12,9 @@ import { getProviderHeaders, getProviderUrl, getTranslator, translateRequest } f
 import { getProvider, PROVIDERS, resolveApiFormat } from '../providers';
 import { validateCustomModel } from '../schemaValidator';
 import { getGooglePoolStatus, resetGoogleAccountState } from '../googleAccounts';
-import { clearDiagnostics, getDiagnostics } from '../diagnostics';
+import { clearDiagnostics, getDiagnostics, latestMeasuredUsageForConversation } from '../diagnostics';
+import { subagentRouting } from '../proxy/subagentRouting';
+import { reasoningReplayCache } from '../proxy/reasoningReplay';
 import type { GeminiBody } from '../proxy/requestOptions';
 
 vi.mock('electron-log', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
@@ -683,7 +686,9 @@ describe('real upstream HTTP routing', () => {
         signal: AbortSignal.timeout(3000),
       });
       expect(response.status).toBe(400);
-      expect(await response.text()).toBe('{"error":{"message":"Upstream returned HTTP 400."}}');
+      expect(JSON.parse(await response.text())).toEqual({
+        error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Upstream returned HTTP 400.' },
+      });
     },
   );
 
@@ -1683,5 +1688,484 @@ describe('provider and configuration contracts', () => {
     expect(parseRetryAfter('2')).toBe(2000);
     expect(parseRetryAfter(new Date(5000).toUTCString(), 1000)).toBe(4000);
     expect(parseRetryAfter('999999')).toBe(30000);
+  });
+
+  it('enforces circuit probe token ownership and bounds tracked states', () => {
+    let now = 1000;
+    const circuit = new CircuitBreaker(() => now, 3);
+    circuit.fail('k1', { failureThreshold: 1 });
+    now += 31_000;
+    const probe = circuit.acquirePermit('k1', { cooldownMs: 30_000 });
+    expect(probe.acquired).toBe(true);
+    expect(probe.probing).toBe(true);
+    // A foreign cancel without the probe token must not release someone else's active probe
+    circuit.cancel('k1', Symbol('foreign'));
+    expect(circuit.acquire('k1', { cooldownMs: 30_000 })).toBe(false);
+    // Cancelling with the owning probe token releases probing cleanly
+    circuit.cancel('k1', probe.token);
+    expect(circuit.acquire('k1', { cooldownMs: 30_000 })).toBe(true);
+
+    // Bounded capacity (3) evicts oldest closed/non-probing state
+    circuit.fail('k2', { failureThreshold: 1 });
+    circuit.fail('k3', { failureThreshold: 1 });
+    circuit.fail('k4', { failureThreshold: 1 });
+    expect(circuit.snapshot().tracked).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('customRequest parity: RPC errors, decompression, lifecycle, and headers', () => {
+  it.each([
+    { status: 400, payload: { error: { code: 'context_length_exceeded', message: 'maximum context length exceeded' } } },
+    { status: 413, payload: { error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 > 200000' } } },
+    { status: 400, payload: { error: { status: 'INVALID_ARGUMENT', message: 'exceeds the maximum number of tokens' } } },
+    { status: 500, payload: { error: 'input exceeds n_ctx context length' } },
+  ])('normalizes context overflow HTTP $status into compaction-triggering 400 INVALID_ARGUMENT', async ({ status, payload }) => {
+    let attempts = 0;
+    const upstream = await serve((_req, res) => {
+      attempts++;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+    const backup = model(upstream);
+    const primary = model(upstream, {
+      maxRetries: 2,
+      fallbackModels: [backup.name],
+      circuitBreaker: { failureThreshold: 1 },
+    });
+    const url = await proxy([primary, backup]);
+    const res = await fetch(url);
+    expect(res.status).toBe(400);
+    const bodyJson = await res.json();
+    expect(bodyJson).toMatchObject({
+      error: {
+        code: 400,
+        status: 'INVALID_ARGUMENT',
+        message: expect.stringContaining('the input token count exceeds the maximum number of tokens allowed'),
+      },
+    });
+    expect(attempts).toBe(1);
+    // Must not trip circuit on 400 context overflow
+    await fetch(url);
+    expect(attempts).toBe(2);
+  });
+
+  it('normalizes local trimContext overflow to HTTP 400 INVALID_ARGUMENT compaction message and skips circuit trip', async () => {
+    const upstream = await serve((_req, res) => success(res));
+    const configured = model(upstream, {
+      contextWindow: 20,
+      maxOutputTokens: 10,
+      circuitBreaker: { failureThreshold: 1 },
+    });
+    const url = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        configured,
+        { contents: [{ role: 'user', parts: [{ text: 'hello '.repeat(100) }] }] },
+        false,
+        [configured],
+        false,
+      );
+    });
+    const res = await fetch(url);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: {
+        code: 400,
+        status: 'INVALID_ARGUMENT',
+        message: expect.stringContaining('the input token count exceeds the maximum number of tokens allowed'),
+      },
+    });
+  });
+
+  it('normalizes Anthropic 529 to 503 UNAVAILABLE with MODEL_CAPACITY_EXHAUSTED, RetryInfo, and Retry-After', async () => {
+    const upstream = await serve((_req, res) => {
+      res.writeHead(529, { 'Content-Type': 'application/json', 'Retry-After': '4' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'secret-raw-text' } }));
+    });
+    const url = await proxy([model(upstream, { provider: 'anthropic', maxRetries: 0 })]);
+    const res = await fetch(url);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('4');
+    const json = await res.json();
+    expect(json).toMatchObject({
+      error: {
+        code: 503,
+        status: 'UNAVAILABLE',
+        details: expect.arrayContaining([
+          expect.objectContaining({ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'MODEL_CAPACITY_EXHAUSTED' }),
+          expect.objectContaining({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '4s' }),
+        ]),
+      },
+    });
+    expect(JSON.stringify(json)).not.toContain('secret-raw-text');
+  });
+
+  it.each([401, 403, 404, 429, 502])('returns Google RPC envelope with sanitized summary for HTTP %i without leaking upstream secrets', async (status) => {
+    const upstream = await serve((_req, res) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...(status === 429 ? { 'Retry-After': '3' } : {}) });
+      res.end(JSON.stringify({ error: { type: 'api_error', code: 'rate_limit_exceeded', message: 'secret-test-token sensitive-prompt' } }));
+    });
+    const configured = model(upstream, { maxRetries: 0, circuitBreaker: { failureThreshold: 1 } });
+    const url = await proxy([configured]);
+    const res = await fetch(url);
+    expect(res.status).toBe(status);
+    const text = await res.text();
+    expect(text).not.toContain('secret-test-token');
+    expect(text).not.toContain('sensitive-prompt');
+    const json = JSON.parse(text);
+    expect(json.error.code).toBe(status);
+    expect(typeof json.error.status).toBe('string');
+    if (status === 429) {
+      expect(res.headers.get('retry-after')).toBe('3');
+      expect(json.error.details).toEqual(
+        expect.arrayContaining([expect.objectContaining({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '3s' })]),
+      );
+    }
+    // 401/403/404 must NEVER trip circuit breaker
+    if ([401, 403, 404].includes(status)) {
+      const before = getProxyMetrics().circuitSkips;
+      await fetch(url);
+      expect(getProxyMetrics().circuitSkips).toBe(before);
+    }
+  });
+
+  it('lifts usageMetadata, promptFeedback, and modelVersion onto outer SSE payload for stream and JSON fallback', async () => {
+    const sseUpstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'TEXT/EVENT-STREAM; charset=utf-8' });
+      const bom = '\uFEFF';
+      res.write(`${bom}data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 }, promptFeedback: { blockReason: 'NONE' }, modelVersion: 'gemini-2.5-pro' })}\r\r`);
+      res.end();
+    });
+    const sseRes = await fetch(await proxy([model(sseUpstream, { provider: 'google' })], true, false));
+    expect(sseRes.status).toBe(200);
+    const sseLine = (await sseRes.text()).split('\n').find((l) => l.startsWith('data: '))!;
+    const sseParsed = JSON.parse(sseLine.slice(6));
+    expect(sseParsed.usageMetadata).toEqual({ promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 });
+    expect(sseParsed.promptFeedback).toEqual({ blockReason: 'NONE' });
+    expect(sseParsed.modelVersion).toBe('gemini-2.5-pro');
+    expect(sseParsed.candidates[0]).not.toHaveProperty('usageMetadata');
+    expect(sseParsed.candidates[0]).not.toHaveProperty('promptFeedback');
+    expect(sseParsed.candidates[0]).not.toHaveProperty('modelVersion');
+
+    const jsonUpstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'fallback-json' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 3, totalTokenCount: 11 },
+          promptFeedback: { safetyRatings: [] },
+          modelVersion: 'gemini-2.5-flash',
+        }),
+      );
+    });
+    const fallbackRes = await fetch(await proxy([model(jsonUpstream, { provider: 'google' })], true, true));
+    expect(fallbackRes.status).toBe(200);
+    const fbLine = (await fallbackRes.text()).split('\n').find((l) => l.startsWith('data: '))!;
+    const fbParsed = JSON.parse(fbLine.slice(6));
+    expect(fbParsed.response.usageMetadata).toEqual({ promptTokenCount: 8, candidatesTokenCount: 3, totalTokenCount: 11 });
+    expect(fbParsed.response.promptFeedback).toEqual({ safetyRatings: [] });
+    expect(fbParsed.response.modelVersion).toBe('gemini-2.5-flash');
+    expect(fbParsed.response.candidates[0]).not.toHaveProperty('usageMetadata');
+  });
+
+  it.each(['gzip', 'br', 'deflate'] as const)('decompresses %s upstream responses', async (encoding) => {
+    const bodyText = JSON.stringify({ choices: [{ message: { role: 'assistant', content: `ok-${encoding}` }, finish_reason: 'stop' }] });
+    const compressed =
+      encoding === 'gzip'
+        ? zlib.gzipSync(bodyText)
+        : encoding === 'br'
+          ? zlib.brotliCompressSync(bodyText)
+          : zlib.deflateSync(bodyText);
+    const upstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': encoding });
+      res.end(compressed);
+    });
+    const res = await fetch(await proxy([model(upstream)]));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain(`ok-${encoding}`);
+  });
+
+  it('handles rawUrl: true + format: google non-streaming SSE responses, whitespace tool args, and SAFETY empty chunks', async () => {
+    const googleSseUpstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'part1 ' }] } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'part2' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 } })}\n\n`);
+      res.end();
+    });
+    const rawRes = await fetch(await proxy([model(googleSseUpstream, { provider: 'google', rawUrl: true })], false, false));
+    expect(rawRes.status).toBe(200);
+    expect(await rawRes.json()).toMatchObject({
+      candidates: [{ content: { parts: [{ text: 'part1 part2' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
+    });
+
+    const safetyUpstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'SAFETY' }] })}\n\n`);
+      res.end();
+    });
+    const safetyRes = await fetch(await proxy([model(safetyUpstream, { provider: 'google', maxRetries: 2 })], true, false));
+    expect(safetyRes.status).toBe(200);
+    expect(await safetyRes.text()).toContain('"finishReason":"SAFETY"');
+
+    const wsToolUpstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      sse(res, { choices: [{ delta: { tool_calls: [{ index: 0, id: 'ws-1', function: { name: 'ping', arguments: '   ' } }] }, finish_reason: 'tool_calls' }] });
+      sse(res, '[DONE]');
+      res.end();
+    });
+    const wsRes = await fetch(await proxy([model(wsToolUpstream)], true));
+    expect(wsRes.status).toBe(200);
+    expect(await readToolCalls(wsRes, true)).toEqual([{ id: 'ws-1', name: 'ping', args: {} }]);
+  });
+
+  it('preserves HTTP 504 when idleTimeout fires mid-stream and respects caller smaller maxOutputTokens + Anthropic headroom', async () => {
+    const slowStream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': keep-alive\n\n');
+    });
+    const slowRes = await fetch(await proxy([model(slowStream, { idleTimeout: 40, timeout: 500, maxRetries: 0 })], true));
+    expect(slowRes.status).toBe(504);
+
+    const captured: Record<string, unknown>[] = [];
+    const upstream = await serve(async (req, res) => {
+      captured.push(await body(req));
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }));
+    });
+    const anth = model(upstream, { provider: 'anthropic', contextWindow: 200_000 });
+    const customUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        anth,
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 2048 } },
+        false,
+        [anth],
+        false,
+      );
+    });
+    expect((await fetch(customUrl)).status).toBe(200);
+    expect(captured[0].max_tokens).toBe(2048);
+
+    // Without caller maxOutputTokens, Anthropic 200k context must NOT be crushed to 4000
+    const anthNoMax = model(upstream, { provider: 'anthropic', contextWindow: 200_000, thinkingBudget: 8192 });
+    const noMaxUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        anthNoMax,
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        false,
+        [anthNoMax],
+        false,
+      );
+    });
+    expect((await fetch(noMaxUrl)).status).toBe(200);
+    expect(Number(captured[1].max_tokens)).toBeGreaterThan(8192);
+
+    // Without explicit model.maxOutputTokens, OpenAI reasoning/Codex 200k context must NOT be crushed to 4000
+    const oaiCaptured: Record<string, unknown>[] = [];
+    const oaiUpstream = await serve(async (req, res) => {
+      oaiCaptured.push(await body(req));
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+    });
+    const codex200k = model(oaiUpstream, {
+      provider: 'custom',
+      apiFormat: 'openai',
+      externalModelName: 'gpt-6.2-astra',
+      contextWindow: 200_000,
+      reasoningEffort: 'low',
+    });
+    const codexCallerMaxUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        codex200k,
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 16384 } },
+        false,
+        [codex200k],
+        false,
+      );
+    });
+    expect((await fetch(codexCallerMaxUrl)).status).toBe(200);
+    expect(oaiCaptured[0].max_completion_tokens).toBe(16384);
+
+    const codexDefaultUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        codex200k,
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        false,
+        [codex200k],
+        false,
+      );
+    });
+    expect((await fetch(codexDefaultUrl)).status).toBe(200);
+    expect(oaiCaptured[1].max_completion_tokens).toBeGreaterThan(4000);
+
+    // Reject NaN/negative generationConfig.maxOutputTokens
+    const badMaxUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        anth,
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: -10 } },
+        false,
+        [anth],
+        false,
+      );
+    });
+    expect((await fetch(badMaxUrl)).status).toBe(400);
+  });
+
+  it('tracks accountSwitches separately from retryCount, overrides headers case-insensitively, records conversation usage, and uses preparedSubagent', async () => {
+    clearDiagnostics();
+    let poolCalls = 0;
+    const poolUpstream = await serve((req, res) => {
+      poolCalls++;
+      if (req.headers.authorization === 'Bearer acc-1' || poolCalls <= 2) {
+        res.writeHead(poolCalls === 1 ? 429 : 503);
+        res.end('{}');
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { role: 'model', parts: [{ text: 'recovered' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 77, candidatesTokenCount: 11, thoughtsTokenCount: 5 },
+          },
+        }),
+      );
+    });
+    const poolModel = model(poolUpstream, {
+      provider: 'google-cloudcode',
+      maxRetries: 1,
+      googleAccounts: [
+        { id: 'acc-1', accessToken: 'acc-1' },
+        { id: 'acc-2', accessToken: 'acc-2' },
+      ],
+    });
+    const poolUrl = await serve((_req, res) => {
+      void runCustomModelRequest(
+        res,
+        poolModel,
+        { conversationId: 'conv-diag-1', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        false,
+        [poolModel],
+        false,
+      );
+    });
+    expect((await fetch(poolUrl)).status).toBe(200);
+    // 1st attempt acc-1 (429) -> account switch to acc-2 -> 2nd attempt acc-2 (503) -> 1 transient retry -> 3rd attempt (200)
+    expect(poolCalls).toBe(3);
+    expect(latestMeasuredUsageForConversation('conv-diag-1')).toMatchObject({
+      inputTokens: 77,
+      outputTokens: 11,
+      thoughtTokens: 5,
+    });
+
+    // Case-insensitive customHeaders override
+    let seenHeaders: http.IncomingHttpHeaders = {};
+    const headerUpstream = await serve((req, res) => {
+      seenHeaders = req.headers;
+      success(res);
+    });
+    const headerModel = model(headerUpstream, {
+      apiKey: 'default-secret',
+      customHeaders: { authorization: 'Bearer custom-override' },
+    });
+    expect((await fetch(await proxy([headerModel]))).status).toBe(200);
+    expect(seenHeaders.authorization).toBe('Bearer custom-override');
+
+    // preparedSubagent 8th param skips duplicate prepareRequest
+    const prepareSpy = vi.spyOn(subagentRouting, 'prepareRequest');
+    const prepared = subagentRouting.prepareRequest(
+      { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      () => undefined,
+      headerModel.name,
+    );
+    prepareSpy.mockClear();
+    const prepUrl = await serve((_req, res) => {
+      void runCustomModelRequest(res, headerModel, prepared.body, false, [headerModel], false, 'request', prepared);
+    });
+    expect((await fetch(prepUrl)).status).toBe(200);
+    expect(prepareSpy).not.toHaveBeenCalled();
+    prepareSpy.mockRestore();
+  });
+
+  it('frames mid-stream SSE errors as event: error, classifies inline JSON errors, and observes replay after subagent rewrite', async () => {
+    const midStream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      sse(res, { choices: [{ delta: { content: 'partial' } }] });
+      res.write('event: error\ndata: {"error":{"type":"server_error","message":"boom"}}\n\n');
+      res.end();
+    });
+    const midRes = await fetch(await proxy([model(midStream)], true));
+    expect(midRes.status).toBe(200);
+    const midBody = await midRes.text();
+    expect(midBody).toContain('event: error\n');
+    expect(midBody).toContain('"error":');
+    expect(midBody).toContain('"status":"UNAVAILABLE"');
+    expect(midBody).toContain('[server_error]');
+
+    const inlineErr = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 400, message: 'maximum context length exceeded' } }));
+    });
+    const inlineRes = await fetch(await proxy([model(inlineErr)]));
+    expect(inlineRes.status).toBe(400);
+    const inlineBody = await inlineRes.json();
+    expect(inlineBody.error.status).toBe('INVALID_ARGUMENT');
+    expect(inlineBody.error.message.toLowerCase()).toContain('exceeds the maximum number of tokens allowed');
+
+    const rewriteSpy = vi.spyOn(subagentRouting, 'rewriteCandidate').mockImplementation((cand) => {
+      const c = { ...(cand as Record<string, unknown>) };
+      c.content = {
+        role: 'model',
+        parts: [
+          { text: 'rewritten-thought', thought: true },
+          { functionCall: { name: 'rewrittenTool', args: { ok: true } } },
+        ],
+      };
+      return c;
+    });
+    const recordSpy = vi.spyOn(reasoningReplayCache, 'record');
+    try {
+      const toolStream = await serve((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  reasoning_content: 'raw-thought',
+                  tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'rawTool', arguments: '{}' } }],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          }),
+        );
+      });
+      const convId = `conv-rewrite-${Date.now()}`;
+      const replayModel = model(toolStream, { supportsThinking: true });
+      const reqBody = {
+        conversationId: convId,
+        contents: [{ role: 'user', parts: [{ text: 'call tool' }] }],
+      };
+      const firstUrl = await serve((_req, res) => {
+        void runCustomModelRequest(res, replayModel, reqBody, true, [replayModel], false);
+      });
+      const firstRes = await fetch(firstUrl);
+      expect(firstRes.status).toBe(200);
+      await firstRes.text();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+      expect(recordSpy.mock.calls[0][2]).toEqual([
+        { text: 'rewritten-thought', thought: true },
+        expect.objectContaining({ functionCall: { name: 'rewrittenTool', args: { ok: true } } }),
+      ]);
+    } finally {
+      recordSpy.mockRestore();
+      rewriteSpy.mockRestore();
+    }
   });
 });

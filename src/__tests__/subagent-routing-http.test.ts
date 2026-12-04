@@ -1107,4 +1107,102 @@ describe('built-in parent to custom subagent through native Google HTTP forwardi
       expect(upstream.requests).toHaveLength(0);
     },
   );
+
+  it.each([false, true])(
+    'fails closed when a custom parent targets a disabled exact model whose lastSegment collides with an enabled sibling, stream=%s',
+    async (stream) => {
+      const upstream = await providerFixture((input) =>
+        input.model === 'parent' ? [{ Model: 'models/collide', Prompt: 'Do not reroute disabled target' }] : undefined,
+      );
+      const parent = model(upstream.url, 'openai', 'parent');
+      const disabled = { ...model(upstream.url, 'openai', 'collide'), enabled: false };
+      const sibling = model(upstream.url, 'openai', 'team/collide');
+      const proxy = await fixture([parent, disabled, sibling], upstream.url);
+
+      const response = await request(proxy, parent.name, 'Start parent', stream, 'disabled-collide-parent');
+      expect(response.status).toBe(400);
+      const wire = await response.text();
+      expect(wire).toContain('error');
+      expect(wire).not.toContain('"functionCall"');
+      expect(wire).not.toContain('antigravity-subagent-route:');
+      expect(upstream.requests.map((entry) => entry.model)).toEqual(['parent']);
+    },
+  );
+
+  it('fails closed on continued subagent route if the disabled target collides with an enabled sibling', async () => {
+    const upstream = await providerFixture((input) =>
+      input.model === 'parent' ? [{ Model: 'models/collide', Prompt: 'Collide sibling task' }] : undefined,
+    );
+    const activeTarget = model(upstream.url, 'openai', 'collide');
+    const parent = model(upstream.url, 'openai', 'parent');
+    const sibling = model(upstream.url, 'openai', 'team/collide');
+    let modelsSnapshot: CustomModel[] = [parent, activeTarget, sibling];
+
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'agy-subagent-'));
+    directories.push(directory);
+    fs.writeFileSync(path.join(directory, 'custom_models.json'), JSON.stringify({ models: modelsSnapshot }));
+    const dependencies: Record<string, unknown> = {
+      http: {
+        ...http,
+        createServer: (handler: http.RequestListener) => {
+          const server = http.createServer(handler);
+          servers.push(server);
+          return server;
+        },
+      },
+      https: {
+        request: (target: URL, options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) =>
+          http.request(new URL(target.pathname + target.search, upstream.url), options, callback),
+      },
+      fs,
+      path,
+      zlib,
+      electron: { app: { getAppPath: () => directory } },
+      'electron-log': { info: vi.fn(), error: vi.fn(), warn: vi.fn() },
+      './proxy/shared': shared,
+      './proxy/modelUtils': modelUtils,
+      './proxy/modelCatalog': modelCatalog,
+      './modelIdentity': modelIdentity,
+      './proxy/cloudCodeRouting': { CloudCodeRouting },
+      './proxy/subagentRouting': subagentRouting,
+      './proxy/subagentModels': subagentModels,
+      './proxy/googlePoolFailover': googlePoolFailover,
+      './proxy/nativeSubagentResponse': nativeSubagentResponse,
+      './proxy/customRequest': customRequest,
+      './modelStore': { readModelConfig: () => modelsSnapshot.map((entry) => ({ ...entry })) },
+      './schemaValidator': { validateCustomModel },
+      './cryptoStore': { decryptModels: (values: CustomModel[]) => values, removePlaintextBackup: () => false },
+      './proxy/loopbackSecurity': loopbackSecurity,
+      './proxy/listen': {
+        getRequiredProxyPort: () => undefined,
+        listenProxy: (server: http.Server) => listenProxy(server, 0),
+      },
+    };
+    const module = {
+      exports: {} as { startProxy(options: ProxyStartOptions): Promise<number>; stopProxy(): Promise<void> },
+    };
+    runInNewContext(compiled, {
+      module,
+      exports: module.exports,
+      URL,
+      Buffer,
+      process,
+      setTimeout,
+      clearTimeout,
+      require: (id: string) => {
+        if (!Object.hasOwn(dependencies, id)) throw new Error(`Unexpected proxy dependency: ${id}`);
+        return dependencies[id];
+      },
+    });
+    proxies.push(module.exports);
+    const proxy = `http://127.0.0.1:${await module.exports.startProxy({ dataDirectory: directory })}`;
+
+    const [call] = await toolCalls(await request(proxy, parent.name, 'Start parent', false, 'parent'), false);
+    // Disable the routed target before continuation while keeping colliding sibling enabled.
+    modelsSnapshot = [parent, { ...activeTarget, enabled: false }, sibling];
+    const childResponse = await request(proxy, parent.name, call.args.Subagents[0].Prompt, false, 'child');
+    expect(childResponse.status).toBe(400);
+    expect(await childResponse.text()).not.toContain('CHILD OK');
+    expect(upstream.requests.map((entry) => entry.model)).toEqual(['parent']);
+  });
 });

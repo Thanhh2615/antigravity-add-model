@@ -264,4 +264,70 @@ describe('explicit text-only model delegation through the real provider pipeline
       expect((await run({ model: 'models/child', prompt: 'after cancellation' })).status).toBe(200),
     );
   });
+
+  it('uses url.pathname, accepts case-insensitive trimmed content-type, checks prompt/context boundaries separately, and times out stalled bodies', async () => {
+    const queryResponse = await fetch(`${endpoint}/_addon/delegation/run?trace=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'Application/JSON ; charset=utf-8' },
+      body: JSON.stringify({
+        model: 'models/child',
+        prompt: 'Split prefix [antigravity-',
+        context: 'subagent-route:1234] split suffix',
+      }),
+    });
+    expect(queryResponse.status).toBe(200);
+    expect(await queryResponse.json()).toMatchObject({ candidates: [{ content: { parts: [{ text: 'CHILD RESULT' }] } }] });
+
+    const timeoutHandler = createModelDelegation(() => models, { bodyTimeoutMs: 60 });
+    const timeoutEndpoint = await listen((req, res) => {
+      if (!timeoutHandler(req, res)) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    const timeoutUrl = new URL(timeoutEndpoint);
+    const stalledResult = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: timeoutUrl.hostname,
+          port: timeoutUrl.port,
+          path: '/_addon/delegation/run',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': '100' },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => resolve({ status: res.statusCode!, body }));
+        },
+      );
+      req.setTimeout(1500, () => req.destroy(new Error('client wait timeout')));
+      req.on('error', reject);
+      req.write('{"model":"models/child"');
+    });
+    expect(stalledResult.status).toBe(408);
+    expect(JSON.parse(stalledResult.body).error.message).toMatch(/timed out/i);
+  });
+
+  it('guards res.headersSent in catch when runCustomModelRequest rejects after headers are sent', async () => {
+    const cr = await import('../proxy/customRequest');
+    const spy = vi.spyOn(cr, 'runCustomModelRequest').mockImplementationOnce(async (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"partial":true');
+      throw new Error('simulated post-header failure');
+    });
+    try {
+      const response = await fetch(`${endpoint}/_addon/delegation/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'models/child', prompt: 'fail after headers' }),
+      }).catch(() => null);
+      expect(response === null || response.status === 200).toBe(true);
+      // Concurrency slot must still be released cleanly after failure.
+      expect((await run({ model: 'models/child', prompt: 'after post-header failure' })).status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -22,6 +22,66 @@ interface IdentityState {
   reserved: number[];
 }
 
+interface IdentityMemoEntry {
+  fileStamp: string;
+  modelsSignature: string;
+  identities: ModelIdentity[];
+}
+
+const IDENTITY_MEMO_MAX = 64;
+const identityMemo = new Map<string, IdentityMemoEntry>();
+const identityMemoStats = { hits: 0, misses: 0 };
+
+export function getIdentityMemoStats(): { hits: number; misses: number } {
+  return { ...identityMemoStats };
+}
+
+function buildModelsSignature(models: IdentityModel[]): string {
+  return JSON.stringify(models.map((model) => [model.name, model.displayName ?? '', model.externalModelName ?? '']));
+}
+
+function readFileStamp(filename: string): string | undefined {
+  try {
+    const stat = fs.statSync(filename);
+    return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function setIdentityMemo(dirKey: string, entry: IdentityMemoEntry): void {
+  if (identityMemo.has(dirKey)) identityMemo.delete(dirKey);
+  identityMemo.set(dirKey, entry);
+  if (identityMemo.size > IDENTITY_MEMO_MAX) {
+    const oldest = identityMemo.keys().next().value;
+    if (oldest !== undefined) identityMemo.delete(oldest);
+  }
+}
+
+/**
+ * Read persisted native identities without acquiring locks or writing files.
+ * Returns catalogId-only entries when custom_model_identities.json does not exist or cannot be read.
+ */
+export function readModelIdentitiesSnapshot(dataDirectory: string, models: IdentityModel[]): ModelIdentity[] {
+  const filename = path.join(path.resolve(dataDirectory), 'custom_model_identities.json');
+  let assignments: Record<string, number> = {};
+  try {
+    if (fs.existsSync(filename)) {
+      assignments = loadState(filename).assignments;
+    }
+  } catch {
+    assignments = {};
+  }
+  return models.map((model) => {
+    const index = assignments[model.name];
+    return {
+      name: model.name,
+      catalogId: catalogModelSlug(model, models),
+      ...(index === undefined ? {} : { placeholderId: `MODEL_PLACEHOLDER_M${index}`, placeholderValue: index + 1000 }),
+    };
+  });
+}
+
 function hash(value: string): number {
   let result = 5381;
   for (let i = 0; i < value.length; i++) result = ((result << 5) + result + value.charCodeAt(i)) | 0;
@@ -82,6 +142,70 @@ function loadState(filename: string): IdentityState {
   }
 }
 
+function pauseSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      /* Fallback busy wait if SharedArrayBuffer is unavailable. */
+    }
+  }
+}
+
+const TRANSIENT_UNLINK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+function releaseLockfile(lockfile: string, owner: string, wroteOwner: boolean): void {
+  const retryDelaysMs = [10, 25, 50, 100];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (wroteOwner && fs.readFileSync(lockfile, 'utf8') !== owner) return;
+      fs.unlinkSync(lockfile);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return;
+      if (!TRANSIENT_UNLINK_CODES.has(code || '') || attempt >= retryDelaysMs.length) return;
+      pauseSync(retryDelaysMs[attempt]);
+    }
+  }
+}
+
+function inspectStoppedLockPid(lockfile: string): number | undefined {
+  try {
+    const { pid } = JSON.parse(fs.readFileSync(lockfile, 'utf8'));
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0);
+      } catch (failure) {
+        if ((failure as NodeJS.ErrnoException).code === 'ESRCH') return pid;
+      }
+    }
+  } catch {
+    /* A live owner may not have written its PID yet; never steal its lock. */
+  }
+  return undefined;
+}
+
+/** Check whether a raw placeholder selector was allocated to a custom model (even if disabled/removed). */
+export function isOwnedCustomPlaceholder(dataDirectory: string, selector: unknown): boolean {
+  const normalized =
+    typeof selector === 'string' && selector.startsWith('models/') ? selector.slice('models/'.length) : selector;
+  const index = placeholderIndex(normalized);
+  if (index === undefined) {
+    return typeof normalized === 'string' && /^MODEL_PLACEHOLDER_M\d+$/.test(normalized);
+  }
+  try {
+    const state = loadState(path.join(dataDirectory, 'custom_model_identities.json'));
+    const reserved = new Set(state.reserved);
+    if (reserved.has(index)) return false;
+    return Object.values(state.assignments).includes(index);
+  } catch {
+    // Fail closed when custom identity metadata exists but is corrupt/unreadable.
+    return true;
+  }
+}
+
 /**
  * Persist enum ownership independently of model ordering, display labels and secrets.
  * Removed models retain their assignment so cached IDE selections never select a different model.
@@ -92,41 +216,64 @@ export function allocateModelIdentities(
   models: IdentityModel[],
   upstream?: unknown,
 ): ModelIdentity[] {
-  fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-  const lockfile = path.join(dataDirectory, 'custom_model_identities.lock');
+  const resolvedDir = path.resolve(dataDirectory);
+  const lockfile = path.join(resolvedDir, 'custom_model_identities.lock');
+  const filename = path.join(resolvedDir, 'custom_model_identities.json');
+  const modelsSignature = buildModelsSignature(models);
+  if (upstream === undefined && !fs.existsSync(lockfile)) {
+    const stamp = readFileStamp(filename);
+    const cached = stamp ? identityMemo.get(resolvedDir) : undefined;
+    if (cached && cached.fileStamp === stamp && cached.modelsSignature === modelsSignature) {
+      identityMemoStats.hits += 1;
+      return cached.identities.map((entry) => ({ ...entry }));
+    }
+  }
+  identityMemoStats.misses += 1;
+  fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
   const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
-  let lock: number;
-  try {
-    lock = fs.openSync(lockfile, 'wx', 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      let stoppedPid: number | undefined;
-      try {
-        const { pid } = JSON.parse(fs.readFileSync(lockfile, 'utf8'));
-        if (Number.isInteger(pid) && pid > 0) {
-          try {
-            process.kill(pid, 0);
-          } catch (failure) {
-            if ((failure as NodeJS.ErrnoException).code === 'ESRCH') stoppedPid = pid;
-          }
-        }
-      } catch {
-        /* A live owner may not have written its PID yet; never steal its lock. */
-      }
-      if (stoppedPid !== undefined)
+  const backoffMs = [15, 25, 45, 75];
+  let lock: number | undefined;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      lock = fs.openSync(lockfile, 'wx', 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const stoppedPid = inspectStoppedLockPid(lockfile);
+      if (stoppedPid !== undefined) {
         throw new Error(
           `Native model identity lock remains from stopped process ${stoppedPid}. Close Antigravity and proxy processes, remove only ${lockfile}, then retry. Preserve custom_model_identities.json.`,
         );
-      throw new Error('Native model identities are being updated by another process; retry after it finishes');
+      }
+      if (attempt >= backoffMs.length) {
+        throw new Error('Native model identities are being updated by another process; retry after it finishes');
+      }
+      pauseSync(backoffMs[attempt]);
     }
-    throw error;
   }
+  let wroteOwner = false;
   try {
     fs.writeFileSync(lock, owner);
-    return allocateLocked(dataDirectory, models, upstream);
+    wroteOwner = true;
+    const result = allocateLocked(resolvedDir, models, upstream);
+    const postStamp = readFileStamp(filename);
+    if (postStamp) {
+      setIdentityMemo(resolvedDir, {
+        fileStamp: postStamp,
+        modelsSignature,
+        identities: result.map((entry) => ({ ...entry })),
+      });
+    } else {
+      identityMemo.delete(resolvedDir);
+    }
+    return result;
   } finally {
-    fs.closeSync(lock);
-    if (fs.readFileSync(lockfile, 'utf8') === owner) fs.unlinkSync(lockfile);
+    try {
+      fs.closeSync(lock);
+    } catch {
+      /* Preserve primary error on close failure. */
+    }
+    releaseLockfile(lockfile, owner, wroteOwner);
   }
 }
 

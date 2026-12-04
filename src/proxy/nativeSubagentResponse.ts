@@ -153,7 +153,7 @@ export async function forwardNativeGeneration(
   downstream: http.ServerResponse,
   routing: NativeSubagentRouting,
   streamHint: boolean,
-): Promise<void> {
+): Promise<boolean> {
   const successful = (upstream.statusCode || 200) >= 200 && (upstream.statusCode || 200) < 300;
   const contentType = upstream.headers['content-type'];
   const streaming = contentType ? contentType.split(';')[0].trim().toLowerCase() === 'text/event-stream' : streamHint;
@@ -209,7 +209,7 @@ export async function forwardNativeGeneration(
   try {
     if (disconnected) {
       onClose();
-      return;
+      return false;
     }
     if (successful) {
       const transforms = decoders(upstream.headers['content-encoding']);
@@ -269,6 +269,7 @@ export async function forwardNativeGeneration(
     if (transportError) throw transportError;
     begin();
     downstream.end();
+    return true;
   } catch (error) {
     upstream.destroy();
     if (source !== upstream) source.destroy();
@@ -292,6 +293,7 @@ export async function forwardNativeGeneration(
         downstream.destroy();
       }
     }
+    return false;
   } finally {
     await completion;
     downstream.off('close', onClose);

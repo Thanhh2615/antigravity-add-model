@@ -4,8 +4,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import { AddressInfo } from 'node:net';
-import { ModelStore, normalizeModelConfig } from '../modelStore';
+import { ModelStore, isMaskedSecret, normalizeModelConfig } from '../modelStore';
 import { createModelManager, modelListUrl, requestJson } from '../modelManagement';
+import { validateCustomModel } from '../schemaValidator';
+import { resolveApiFormat } from '../providers';
 import { GoogleLoginOptions } from '../googleOAuth';
 import { GoogleAccount, acquireGoogleAccount, getGooglePoolStatus, resetGoogleAccountState } from '../googleAccounts';
 import { detectModelCapabilities } from '../proxy/modelUtils';
@@ -1630,5 +1632,239 @@ describe('reasoning effort persistence and upstream update check', () => {
     await expect(
       manager.openUpstreamUrl('https://github.com:8443/vahapogut/antigravity-add-model'),
     ).rejects.toThrow(/vahapogut\/antigravity-add-model/);
+  });
+});
+
+describe('parity fixes: store, schemaValidator, discovery, effort variants & formats', () => {
+  it('supports setReasoningEffort for openai, anthropic (including legacy presets) and google when thinking enabled', () => {
+    const { manager } = setup();
+    for (const [name, provider, apiFormat] of [
+      ['models/claude', 'anthropic', 'anthropic'],
+      ['models/deepseek-legacy', 'deepseek', undefined],
+      ['models/gemini', 'google', 'google'],
+    ] as const) {
+      manager.saveModel({
+        ...entry,
+        name,
+        provider,
+        ...(apiFormat ? { apiFormat } : {}),
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+      });
+      manager.store.setReasoningEffort(
+        {
+          name,
+          provider,
+          apiUrl: entry.apiUrl,
+          externalModelName: entry.externalModelName,
+          ...(apiFormat ? { apiFormat } : {}),
+        },
+        'high',
+      );
+      expect(manager.store.list().find((m) => m.name === name)?.reasoningEffort).toBe('high');
+    }
+    expect(resolveApiFormat('deepseek')).toBe('anthropic');
+    expect(resolveApiFormat('kimi')).toBe('anthropic');
+    expect(resolveApiFormat('fireworks')).toBe('anthropic');
+    expect(resolveApiFormat('lmstudio')).toBe('anthropic');
+    expect(resolveApiFormat('llamacpp')).toBe('anthropic');
+    expect(resolveApiFormat('openrouter')).toBe('openai');
+  });
+
+  it('matches only exact masked secrets and round-trips real secrets containing "..." or "***"', () => {
+    expect(isMaskedSecret('********')).toBe(true);
+    expect(isMaskedSecret('***')).toBe(true);
+    expect(isMaskedSecret('sk-live...secret')).toBe(false);
+    expect(isMaskedSecret('***secret***')).toBe(false);
+    const { manager } = setup();
+    manager.saveModel({
+      ...entry,
+      apiKey: 'sk-live...secret',
+      customHeaders: { 'x-token': '***header...value***' },
+    });
+    const stored = manager.store.read()[0];
+    expect(codec.decryptString(stored.apiKey!)).toBe('sk-live...secret');
+    expect(codec.decryptString((stored.customHeaders as Record<string, string>)['x-token'])).toBe(
+      '***header...value***',
+    );
+  });
+
+  it('drops legacy fallbackModel in normalizeModelConfig, ignores empty strings, and tolerates invalid existing apiUrl', () => {
+    const normalized = normalizeModelConfig({
+      models: [
+        { ...entry, fallbackModel: '' },
+        { ...entry, name: 'models/with-fb', fallbackModel: 'models/test' },
+      ],
+    });
+    expect(normalized[0]).not.toHaveProperty('fallbackModel');
+    expect(normalized[0]).not.toHaveProperty('fallbackModels');
+    expect(normalized[1]).not.toHaveProperty('fallbackModel');
+    expect(normalized[1].fallbackModels).toEqual(['models/test']);
+
+    const { manager } = setup();
+    fs.writeFileSync(
+      manager.store.filename,
+      JSON.stringify({ models: [{ ...entry, apiUrl: 'not-a-valid-url', apiKey: '' }] }),
+    );
+    expect(() => manager.saveModel({ ...entry, apiKey: '' })).not.toThrow();
+    fs.writeFileSync(
+      manager.store.filename,
+      JSON.stringify({ models: [{ ...entry, apiUrl: 'not-a-valid-url', apiKey: 'old-key' }] }),
+    );
+    expect(() => manager.saveModel({ ...entry, apiKey: '********' })).toThrow('fresh credentials');
+  });
+
+  it('serializes in-process store writes cleanly without dropping updates', async () => {
+    const { manager } = setup();
+    await Promise.all([
+      manager.store.runSerialized(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        manager.store.save({ ...entry, name: 'models/one' });
+      }),
+      manager.store.runSerialized(() => {
+        manager.store.save({ ...entry, name: 'models/two' });
+      }),
+    ]);
+    expect(manager.store.read().map((m) => m.name)).toEqual(['models/one', 'models/two']);
+  });
+
+  it('validates empty-suffix names, falsy non-strings, Anthropic thinkingBudget, cloudcode Authorization, and header control chars', () => {
+    for (const badName of ['models/', '/', 'provider/', 'models/   ']) {
+      expect(validateCustomModel({ ...entry, name: badName }).valid).toBe(false);
+    }
+    for (const badField of ['externalModelName', 'displayName', 'apiKey', 'description'] as const) {
+      for (const falsy of [false, 0, null]) {
+        expect(validateCustomModel({ ...entry, [badField]: falsy }).valid).toBe(false);
+      }
+    }
+    expect(validateCustomModel({ ...entry, provider: 'anthropic', thinkingBudget: 512 }).valid).toBe(false);
+    expect(
+      validateCustomModel({ ...entry, provider: 'anthropic', thinkingBudget: 4096, maxOutputTokens: 4096 }).valid,
+    ).toBe(false);
+    expect(
+      validateCustomModel({ ...entry, provider: 'anthropic', thinkingBudget: 4096, maxOutputTokens: 8192 }).valid,
+    ).toBe(true);
+    expect(validateCustomModel({ ...entry, provider: 'anthropic', thinkingBudget: 0 }).valid).toBe(true);
+    expect(
+      validateCustomModel({ ...googleEntry, customHeaders: { authorization: 'Bearer hijack' } }).valid,
+    ).toBe(false);
+    for (const badVal of ['val\0x', 'val\x01x', 'val\x08x']) {
+      expect(validateCustomModel({ ...entry, customHeaders: { 'X-Custom': badVal } }).valid).toBe(false);
+    }
+  });
+
+  it('discovers paginated Anthropic, paginated Google with thinking/methods filter, non-chat filtered OpenAI, and Ollama /api/show metadata', async () => {
+    const anthropicPages: string[] = [];
+    const anthropicUrl = await server((req, res) => {
+      const u = new URL(req.url!, 'http://localhost');
+      const after = u.searchParams.get('after_id') || '';
+      anthropicPages.push(after);
+      res.end(
+        JSON.stringify(
+          after
+            ? { data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6', max_input_tokens: 200000, max_tokens: 64000 }], has_more: false }
+            : { data: [{ id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', max_input_tokens: 1000000, max_tokens: 128000 }], has_more: true, last_id: 'claude-opus-4-6' },
+        ),
+      );
+    });
+    const { manager } = setup();
+    const anthropicFound = await manager.discoverModels({ provider: 'anthropic', apiUrl: `${anthropicUrl}/v1/messages`, apiKey: 'k' });
+    expect(anthropicPages).toEqual(['', 'claude-opus-4-6']);
+    expect(anthropicFound.models).toEqual([
+      { id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', contextWindow: 1000000, maxOutputTokens: 128000 },
+      { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', contextWindow: 200000, maxOutputTokens: 64000 },
+    ]);
+
+    const googlePages: string[] = [];
+    const googleUrl = await server((req, res) => {
+      const u = new URL(req.url!, 'http://localhost');
+      const token = u.searchParams.get('pageToken') || '';
+      googlePages.push(token);
+      res.end(
+        JSON.stringify(
+          token
+            ? {
+                models: [
+                  { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', inputTokenLimit: 1048576, outputTokenLimit: 65536, thinking: true, supportedGenerationMethods: ['generateContent', 'countTokens'] },
+                  { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+                ],
+              }
+            : {
+                models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1048576, outputTokenLimit: 65536, thinking: true, supportedGenerationMethods: ['generateContent'] }],
+                nextPageToken: 'page-2',
+              },
+        ),
+      );
+    });
+    const googleFound = await manager.discoverModels({ provider: 'google', apiUrl: `${googleUrl}/v1beta`, apiKey: 'g' });
+    expect(googlePages).toEqual(['', 'page-2']);
+    expect(googleFound.models).toEqual([
+      { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', contextWindow: 1048576, maxOutputTokens: 65536, supportsThinking: true },
+      { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', contextWindow: 1048576, maxOutputTokens: 65536, supportsThinking: true },
+    ]);
+
+    const openaiUrl = await server((_req, res) => {
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'gpt-5' },
+            { id: 'gpt-4o' },
+            { id: 'text-embedding-3-small' },
+            { id: 'dall-e-3' },
+            { id: 'gpt-image-1' },
+            { id: 'whisper-1' },
+            { id: 'tts-1-hd' },
+            { id: 'omni-moderation-latest' },
+            { id: 'babbage-002' },
+            { id: 'gpt-4o-transcribe' },
+            { id: 'gpt-4o-realtime-preview' },
+          ],
+        }),
+      );
+    });
+    const openaiFound = await manager.discoverModels({ provider: 'openai', apiUrl: `${openaiUrl}/v1/chat/completions`, apiKey: 'o' });
+    expect(openaiFound.models.map((m) => m.id)).toEqual(['gpt-5', 'gpt-4o']);
+
+    const ollamaUrl = await server(async (req, res) => {
+      if (req.url === '/v1/models') {
+        res.end(JSON.stringify({ data: [{ id: 'qwen3:8b' }, { id: 'nomic-embed-text' }] }));
+        return;
+      }
+      if (req.url === '/api/show') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (body.model === 'qwen3:8b') {
+          res.end(
+            JSON.stringify({
+              model_info: { 'general.architecture': 'qwen3', 'qwen3.context_length': 40960 },
+              capabilities: ['completion', 'thinking', 'vision'],
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ capabilities: ['embedding'], model_info: { 'bert.context_length': 8192 } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const ollamaFound = await manager.discoverModels({ provider: 'ollama', apiUrl: `${ollamaUrl}/v1/chat/completions`, apiKey: '' });
+    expect(ollamaFound.models).toEqual([
+      { id: 'qwen3:8b', displayName: 'qwen3:8b', contextWindow: 40960, supportsThinking: true, supportsVision: true },
+    ]);
+  });
+
+  it('creates all declared effort variants without dropping high/xhigh and does not throw spuriously on contextWindow === 16384', () => {
+    const { manager } = setup();
+    manager.saveModel({
+      ...entry,
+      name: 'models/all-efforts',
+      provider: 'anthropic',
+      contextWindow: 16384,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    expect(manager.createEffortVariants('models/all-efforts')).toEqual({ success: true, count: 4 });
+    const created = manager.store.read().slice(1);
+    expect(created.map((m) => m.reasoningEffort)).toEqual(['minimal', 'low', 'medium', 'high']);
+    expect(created.every((m) => Number(m.maxOutputTokens) < 16384)).toBe(true);
   });
 });

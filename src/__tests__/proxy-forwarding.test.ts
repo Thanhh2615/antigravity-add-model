@@ -14,6 +14,7 @@ import ts from 'typescript';
 import { listenProxy } from '../proxy/listen';
 import { CloudCodeRouting } from '../proxy/cloudCodeRouting';
 import * as modelCatalog from '../proxy/modelCatalog';
+import * as modelUtils from '../proxy/modelUtils';
 import * as modelIdentity from '../modelIdentity';
 import * as customRequest from '../proxy/customRequest';
 import type { ProxyStartOptions } from '../proxy';
@@ -81,7 +82,7 @@ async function fixture(
     electron: { app: { getAppPath: () => path.resolve('scratch/forwarding-fixture') } },
     'electron-log': log,
     './proxy/shared': { startCleanupInterval: vi.fn(), stopCleanupInterval: vi.fn(), recordOfficialQuota },
-    './proxy/modelUtils': {},
+    './proxy/modelUtils': modelUtils,
     './proxy/modelCatalog': modelCatalog,
     './modelIdentity': modelIdentity,
     './proxy/subagentRouting': subagentRoutingModule,
@@ -128,6 +129,7 @@ async function fixture(
   });
   proxies.push(module.exports);
   return {
+    directory,
     url: `http://127.0.0.1:${await module.exports.startProxy({ dataDirectory: directory, ideCloudCodeRouting, shutdownGraceMs })}`,
     forwarded,
     log,
@@ -841,4 +843,112 @@ describe('buffered Google metadata forwarding', () => {
       expect(proxy.forwarded[0].headers.connection).toBeUndefined();
     },
   );
+});
+
+describe('proxy.ts parity: fail-closed identity, GET /v1beta/models, and Cloud Code forwarding', () => {
+  it('fails closed without forwarding to Google for unmatched custom-*, disabled models, and owned MODEL_PLACEHOLDER_M* selectors', async () => {
+    const upstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"shouldNotReachGoogle":true}');
+    });
+    const proxy = await fixture(upstream, false, undefined, undefined, [
+      {
+        name: 'models/disabled-one',
+        displayName: 'Disabled One',
+        provider: 'openai',
+        apiUrl: `${upstream}/v1/chat/completions`,
+        apiKey: '',
+        enabled: false,
+      },
+    ]);
+    // Write an owned placeholder identity record for an orphaned placeholder.
+    fs.writeFileSync(
+      path.join(proxy.directory, 'custom_model_identities.json'),
+      JSON.stringify({ version: 1, reserved: [], assignments: { 'models/orphaned-custom': 412 } }),
+    );
+
+    const targets = [
+      { method: 'POST', path: '/v1beta/models/custom-does-not-exist:generateContent', body: '{"contents":[]}' },
+      { method: 'POST', path: '/v1/models/MODEL_PLACEHOLDER_M412:streamGenerateContent?alt=sse', body: '{"contents":[]}' },
+      { method: 'POST', path: '/v1beta/models/custom-does-not-exist:countTokens', body: '{"contents":[]}' },
+      { method: 'POST', path: '/v1internal:countTokens', body: JSON.stringify({ model: 'MODEL_PLACEHOLDER_M412', request: { contents: [] } }) },
+      { method: 'POST', path: '/v1internal:generateContent', body: JSON.stringify({ model: 'disabled-one', request: { contents: [] } }) },
+      { method: 'GET', path: '/v1beta/models/custom-does-not-exist', body: undefined },
+    ];
+    for (const target of targets) {
+      const res = await fetch(`${proxy.url}${target.path}`, {
+        method: target.method,
+        ...(target.body ? { body: target.body, headers: { 'Content-Type': 'application/json' } } : {}),
+      });
+      expect(res.status, target.path).toBeGreaterThanOrEqual(400);
+      expect(res.status, target.path).toBeLessThan(500);
+      const errJson = await res.json();
+      expect(errJson.error?.code).toBe(res.status);
+    }
+    expect(proxy.forwarded).toHaveLength(0);
+  });
+
+  it('decodes chunked UTF-8 and handles pre-header timeouts on GET /v1beta/models with aligned fallback schema', async () => {
+    const upstream = await serve((req, res) => {
+      if (req.url === '/v1beta/models') {
+        if (req.headers['x-force-timeout'] === '1') {
+          // Hang before headers; proxy setTimeout must still abort cleanly without calling inside response callback.
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        const full = Buffer.from(JSON.stringify({ models: [{ name: 'models/native-utf8', displayName: 'Tiếng Việt ✓' }] }), 'utf8');
+        // Split right inside a multi-byte UTF-8 sequence.
+        const splitIdx = full.indexOf('✓') + 1;
+        res.write(full.subarray(0, splitIdx));
+        setTimeout(() => res.end(full.subarray(splitIdx)), 10);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const proxy = await fixture(upstream, false, undefined, undefined, [
+      {
+        name: 'models/fb-custom',
+        displayName: 'Fallback Custom',
+        provider: 'openai',
+        apiUrl: `${upstream}/v1/chat/completions`,
+        apiKey: '',
+      },
+    ]);
+    const okRes = await fetch(`${proxy.url}/v1beta/models`);
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { models: Record<string, unknown>[] };
+    expect(okBody.models.some((m) => m.displayName === 'Tiếng Việt ✓')).toBe(true);
+    const customEntry = okBody.models.find((m) => m.displayName === 'Fallback Custom')!;
+    expect(customEntry.version).toBe('1.0');
+    expect(Array.isArray(customEntry.supportedGenerationMethods)).toBe(true);
+    expect(customEntry.supportedGenerationMethods).toContain('countTokens');
+  });
+
+  it('routes /v1internal:retrieveUserQuotaSummary via cloudCodeRouting and decompresses gzip/br/deflate Cloud Code responses', async () => {
+    const upstream = await serve((req, res) => {
+      if (req.url === '/v1internal:retrieveUserQuotaSummary') {
+        const compressed = zlib.brotliCompressSync(JSON.stringify({ summary: 'alt-routed' }));
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'br' });
+        res.end(compressed);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+    const lookupCalls: string[] = [];
+    const proxy = await fixture(upstream, true, async (_headers, bodyBuf) => {
+      lookupCalls.push(bodyBuf.toString('utf8'));
+      return { status: 200, body: { paidTier: { usesGcpTos: true } } };
+    });
+    const res = await fetch(`${proxy.url}/v1internal:retrieveUserQuotaSummary`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-quota-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: 'p1' }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ summary: 'alt-routed' });
+    expect(lookupCalls).toHaveLength(1);
+    expect(proxy.forwarded[0].target).toBe('https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary');
+  });
 });

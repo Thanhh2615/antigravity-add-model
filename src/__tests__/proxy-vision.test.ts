@@ -211,6 +211,10 @@ describe('images through the desktop HTTP proxy', () => {
         format === 'openai'
           ? { type: 'image_url', image_url: { url: 'https://images.example.test/public.jpg' } }
           : { type: 'image', source: { type: 'url', url: 'https://images.example.test/public.jpg' } };
+      const trailingText =
+        format === 'openai'
+          ? { type: 'text', text: 'Describe the difference' }
+          : { type: 'text', text: 'Describe the difference', cache_control: { type: 'ephemeral' } };
       expect(received.messages).toEqual([
         {
           role: 'user',
@@ -219,7 +223,7 @@ describe('images through the desktop HTTP proxy', () => {
             embedded,
             embedded,
             remote,
-            { type: 'text', text: 'Describe the difference' },
+            trailingText,
           ],
         },
       ]);

@@ -570,6 +570,53 @@ describe('Cloud Code /v1internal:listExperiments proxy boundary', () => {
       expect(roles.orchestrators).toEqual(['gemini-4-neon', 'custom-gpt-6-2-high']);
       expect(roles.orchestrators).not.toContain('custom-gpt-6-2');
       expect(roles.executors).toEqual(['gemini-4-hydrogen']);
+
+      const healthRes = await fetch(`${proxy.url}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as { aicodeMendelActive?: boolean };
+      expect(healthJson.aicodeMendelActive).toBe(true);
+      expect(proxy.log.info).toHaveBeenCalledWith(
+        expect.stringContaining('use-aicode-mendel'),
+      );
+
+      // Verify state resets cleanly when upstream flips use-aicode-mendel back to false
+      upstreamPayload.flags[0] = { name: 'use-aicode-mendel', [boolKey]: false };
+      expect((await post(`${proxy.url}/v1internal:listExperiments`)).status).toBe(200);
+      const updatedHealth = (await (await fetch(`${proxy.url}/health`)).json()) as { aicodeMendelActive?: boolean };
+      expect(updatedHealth.aicodeMendelActive).toBe(false);
     },
   );
+
+  it('tracks read-only use-aicode-mendel diagnostics via /health even when no model opts into nativeRoles', async () => {
+    const upstreamPayload = {
+      flags: [
+        { name: 'use-aicode-mendel', boolValue: true },
+        {
+          name: 'orchestrator-model-roles',
+          stringValue: JSON.stringify({ orchestrators: ['gemini-4-neon'], executors: ['gemini-4-hydrogen'] }),
+        },
+      ],
+    };
+    const upstream = await serve((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(upstreamPayload));
+      });
+    });
+    const proxy = await proxyFixture(upstream, [makeModel('models/ordinary', 'ordinary-worker')]);
+
+    const res = await post(`${proxy.url}/v1internal:listExperiments`);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body.toString('utf8'))).toEqual(upstreamPayload);
+
+    const healthJson = (await (await fetch(`${proxy.url}/health`)).json()) as { aicodeMendelActive?: boolean };
+    expect(healthJson.aicodeMendelActive).toBe(true);
+    expect(proxy.log.info).toHaveBeenCalledWith(expect.stringContaining('use-aicode-mendel'));
+
+    upstreamPayload.flags[0] = { name: 'use-aicode-mendel', boolValue: false };
+    expect((await post(`${proxy.url}/v1internal:listExperiments`)).status).toBe(200);
+    const resetHealth = (await (await fetch(`${proxy.url}/health`)).json()) as { aicodeMendelActive?: boolean };
+    expect(resetHealth.aicodeMendelActive).toBe(false);
+  });
 });

@@ -202,10 +202,19 @@ describe('reasoning replay across native tool turns', () => {
     expect(recovered(cache.restore(history(), model))).toBe('');
   });
 
-  it('bounds entry count and individual/total reasoning characters', () => {
+  it('bounds entry count and individual/total reasoning characters and tombstones overflow', () => {
     const cache = new ReasoningReplayCache();
     cache.record(body(), model, [thought('x'.repeat(256 * 1024 + 1)), call()]);
     expect(recovered(cache.restore(history(), model))).toBe('');
+    // Subsequent observation with the same call group must remain blocked by the overflow tombstone.
+    cache.record(body(), model, [thought('Small follow-up'), call()]);
+    expect(recovered(cache.restore(history(), model))).toBe('');
+
+    // Overflowing a previously recorded entry must also overwrite it with a null tombstone.
+    cache.record(body(), model, [thought('Valid first observation'), call('reuse-overflow')]);
+    expect(recovered(cache.restore(history([call('reuse-overflow')]), model))).toBe('Valid first observation');
+    cache.record(body(), model, [thought('y'.repeat(256 * 1024 + 1)), call('reuse-overflow')]);
+    expect(recovered(cache.restore(history([call('reuse-overflow')]), model))).toBe('');
     for (let i = 0; i <= 256; i++) cache.record(body(), model, [thought(), call(`entry-${i}`)]);
     expect(recovered(cache.restore(history([call('entry-0')]), model))).toBe('');
     expect(recovered(cache.restore(history([call('entry-256')]), model))).toBe('Keep the verified plan.');
