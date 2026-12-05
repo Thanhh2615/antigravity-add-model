@@ -1,9 +1,15 @@
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { CustomModel } from '../proxy';
-import { isThinkingRequestModel, resolveAttemptTimeoutMs, runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
-import { applyRequestOptions } from '../proxy/requestOptions';
+import {
+  deriveOpenAIPromptCacheKey,
+  isThinkingRequestModel,
+  resolveAttemptTimeoutMs,
+  runCustomModelRequest,
+  stopCustomRequests,
+} from '../proxy/customRequest';
+import { applyRequestOptions, type GeminiBody } from '../proxy/requestOptions';
 import { stopCleanupInterval } from '../proxy/shared';
 import { mapGeminiToOpenAI, mapOpenAIToGemini } from '../proxy/translators/openai';
 import { mapAnthropicToGemini } from '../proxy/translators/anthropic';
@@ -194,18 +200,21 @@ describe('Layer 1: Cloud Code wire telemetry (usageMetadata & modelVersion)', ()
 
         const configured = makeModel(upstream, { externalModelName: 'compat-model', maxRetries: 0 });
 
-        // First request: sends stream_options, gets 400/422, retries once without stream_options and succeeds.
+        // First request: sends stream_options, gets 400/422, retries once without stream_options while preserving prompt_cache_key.
         const first = await runProxyRequest(configured, true, true);
         expect(first.status).toBe(200);
         expect(receivedPayloads).toHaveLength(2);
         expect(receivedPayloads[0].stream_options).toEqual({ include_usage: true });
+        expect(typeof receivedPayloads[0].prompt_cache_key).toBe('string');
         expect(receivedPayloads[1]).not.toHaveProperty('stream_options');
+        expect(receivedPayloads[1].prompt_cache_key).toBe(receivedPayloads[0].prompt_cache_key);
 
-        // Second request to same (apiUrl, externalModelName): immediately omits stream_options.
+        // Second request to same (apiUrl, externalModelName): immediately omits stream_options while keeping prompt_cache_key.
         const second = await runProxyRequest(configured, true, true);
         expect(second.status).toBe(200);
         expect(receivedPayloads).toHaveLength(3);
         expect(receivedPayloads[2]).not.toHaveProperty('stream_options');
+        expect(receivedPayloads[2].prompt_cache_key).toBe(receivedPayloads[0].prompt_cache_key);
 
         // Different model on same apiUrl still tries stream_options.
         const otherModel = makeModel(upstream, { externalModelName: 'other-model', maxRetries: 0 });
@@ -216,23 +225,28 @@ describe('Layer 1: Cloud Code wire telemetry (usageMetadata & modelVersion)', ()
       },
     );
 
-    it('does not cache stream_options opt-out when retry without stream_options also fails with 400', async () => {
-      let calls = 0;
+    it('does not cache stream_options or prompt_cache_key opt-out when retry also fails with 400', async () => {
+      const payloads: Record<string, unknown>[] = [];
       const upstream = await serve(async (req, res) => {
-        await readJsonBody(req);
-        calls += 1;
+        payloads.push(await readJsonBody(req));
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'Invalid prompt' } }));
       });
       const configured = makeModel(upstream, { externalModelName: 'bad-prompt-model', maxRetries: 0 });
       const first = await runProxyRequest(configured, true, true);
       expect(first.status).toBe(400);
-      expect(calls).toBe(2);
+      expect(payloads).toHaveLength(2);
+      expect(payloads[0].stream_options).toEqual({ include_usage: true });
+      expect(typeof payloads[0].prompt_cache_key).toBe('string');
+      expect(payloads[1]).not.toHaveProperty('stream_options');
+      expect(payloads[1]).not.toHaveProperty('prompt_cache_key');
 
-      // Next request still attempts stream_options because the 400 was not resolved by removing it.
+      // Next request still attempts both fields because the 400 was not resolved by removing them.
       const second = await runProxyRequest(configured, true, true);
       expect(second.status).toBe(400);
-      expect(calls).toBe(4);
+      expect(payloads).toHaveLength(4);
+      expect(payloads[2].stream_options).toEqual({ include_usage: true });
+      expect(payloads[2].prompt_cache_key).toBe(payloads[0].prompt_cache_key);
     });
   });
 
@@ -702,6 +716,737 @@ describe('Layer 1: Cloud Code wire telemetry (usageMetadata & modelVersion)', ()
         totalTokenCount: 140,
         thoughtsTokenCount: 40,
       });
+    });
+  });
+
+  describe('OpenAI prompt_cache_key affinity and 400/422 compatibility fallback', () => {
+    const UUID_V5_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    async function runBodyRequest(
+      configured: CustomModel,
+      body: GeminiBody,
+      stream = true,
+      kind: 'request' | 'generation-test' = 'request',
+      allModels: CustomModel[] = [configured],
+    ): Promise<Response> {
+      const url = await serve((_req, res) => {
+        void runCustomModelRequest(res, configured, body, stream, allModels, true, kind);
+      });
+      return fetch(url);
+    }
+
+    it('applies prompt_cache_key only for OpenAI format without overriding extraBody.prompt_cache_key', () => {
+      const base = makeModel('http://127.0.0.1:9999');
+      const key = '11111111-2222-5333-8444-555555555555';
+
+      expect(applyRequestOptions({}, base, 'openai', true, undefined, { promptCacheKey: key })).toMatchObject({
+        prompt_cache_key: key,
+      });
+      expect(applyRequestOptions({}, base, 'openai', false, undefined, { promptCacheKey: key })).toMatchObject({
+        prompt_cache_key: key,
+      });
+      expect(applyRequestOptions({}, base, 'anthropic', true, undefined, { promptCacheKey: key })).not.toHaveProperty(
+        'prompt_cache_key',
+      );
+      expect(applyRequestOptions({}, base, 'google', true, undefined, { promptCacheKey: key })).not.toHaveProperty(
+        'prompt_cache_key',
+      );
+
+      const stripped = applyRequestOptions({ prompt_cache_key: 'stale' }, base, 'openai', true, undefined, {
+        promptCacheKey: undefined,
+      });
+      expect(stripped).not.toHaveProperty('prompt_cache_key');
+
+      const customExtra = makeModel('http://127.0.0.1:9999', {
+        extraBody: { prompt_cache_key: 'explicit-user-key' },
+      });
+      expect(applyRequestOptions({}, customExtra, 'openai', true, undefined, { promptCacheKey: key })).toMatchObject({
+        prompt_cache_key: 'explicit-user-key',
+      });
+      expect(
+        applyRequestOptions({}, customExtra, 'openai', true, undefined, { promptCacheKey: undefined }),
+      ).toMatchObject({ prompt_cache_key: 'explicit-user-key' });
+    });
+
+    it('sends a deterministic 36-char RFC 4122 v5 UUID prompt_cache_key across turns without leaking raw IDs or extra headers', async () => {
+      const captured: { payload: Record<string, unknown>; headers: http.IncomingHttpHeaders }[] = [];
+      const upstream = await serve(async (req, res) => {
+        captured.push({ payload: await readJsonBody(req), headers: req.headers });
+        res.setHeader('Content-Type', 'text/event-stream');
+        writeSse(res, { id: 'ok', model: 'gpt-6.2-sol', choices: [{ delta: { content: 'OK' } }] });
+        writeSse(res, { id: 'ok', model: 'gpt-6.2-sol', choices: [{ delta: {}, finish_reason: 'stop' }] });
+        writeSse(res, '[DONE]');
+        res.end();
+      });
+
+      const modelA = makeModel(upstream, { externalModelName: 'gpt-6.2-sol', maxRetries: 0 });
+      const modelB = makeModel(upstream, { externalModelName: 'gpt-6.2-other', maxRetries: 0 });
+
+      const bodies: [CustomModel, GeminiBody][] = [
+        [
+          modelA,
+          {
+            labels: { cascade_id: 'secret-cascade-id-123' },
+            contents: [{ role: 'user', parts: [{ text: 'turn 1' }] }],
+          },
+        ],
+        [
+          modelA,
+          {
+            labels: { cascade_id: 'secret-cascade-id-123' },
+            contents: [
+              { role: 'user', parts: [{ text: 'turn 1' }] },
+              { role: 'model', parts: [{ text: 'reply 1' }] },
+              { role: 'user', parts: [{ text: 'turn 2' }] },
+            ],
+          },
+        ],
+        [
+          modelA,
+          {
+            labels: { cascade_id: 'secret-cascade-id-999' },
+            contents: [{ role: 'user', parts: [{ text: 'turn 1' }] }],
+          },
+        ],
+        [
+          modelB,
+          {
+            labels: { cascade_id: 'secret-cascade-id-123' },
+            contents: [{ role: 'user', parts: [{ text: 'turn 1' }] }],
+          },
+        ],
+        [
+          modelA,
+          {
+            conversationId: 'conv-alpha',
+            contents: [{ role: 'user', parts: [{ text: 'turn 1' }] }],
+          },
+        ],
+        [
+          modelA,
+          {
+            sessionId: 'sess-beta',
+            contents: [{ role: 'user', parts: [{ text: 'turn 1' }] }],
+          },
+        ],
+      ];
+
+      for (const [configured, body] of bodies) {
+        const res = await runBodyRequest(configured, body, true);
+        expect(res.status).toBe(200);
+      }
+
+      const keys = captured.map((entry) => entry.payload.prompt_cache_key);
+      for (const key of keys) {
+        expect(typeof key).toBe('string');
+        expect(key).toMatch(UUID_V5_PATTERN);
+        expect(String(key)).not.toContain('secret-cascade-id');
+      }
+      expect(keys[0]).toBe(keys[1]);
+      expect(keys[2]).not.toBe(keys[0]);
+      expect(keys[3]).not.toBe(keys[0]);
+      expect(keys[4]).not.toBe(keys[0]);
+      expect(keys[5]).not.toBe(keys[4]);
+      expect(captured[0].headers['session-id']).toBeUndefined();
+      expect(captured[0].headers['x-codex-window-id']).toBeUndefined();
+      expect(captured[0].headers['x-opencode-session']).toBeUndefined();
+      expect(captured[0].headers['x-antigravity-conversation-id']).toBeUndefined();
+    });
+
+    it('falls back to a stable first-user fingerprint across systemInstruction drift, isolates distinct conversations, and skips generation-test', async () => {
+      const captured: Record<string, unknown>[] = [];
+      const upstream = await serve(async (req, res) => {
+        captured.push(await readJsonBody(req));
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'ok',
+            model: 'gpt-6.2-sol',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+
+      const configured = makeModel(upstream, { externalModelName: 'gpt-6.2-sol', maxRetries: 0 });
+
+      expect(
+        (
+          await runBodyRequest(
+            configured,
+            {
+              systemInstruction: { parts: [{ text: 'system prompt v1' }] },
+              contents: [{ role: 'user', parts: [{ text: 'fix the cache bug in proxy' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await runBodyRequest(
+            configured,
+            {
+              systemInstruction: { parts: [{ text: 'system prompt v2 (1 byte changed)' }] },
+              contents: [
+                { role: 'user', parts: [{ text: 'fix the cache bug in proxy' }] },
+                { role: 'model', parts: [{ text: 'checking logs' }] },
+                { role: 'user', parts: [{ text: 'check sqlite too' }] },
+              ],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await runBodyRequest(
+            configured,
+            {
+              systemInstruction: { parts: [{ text: 'system prompt v2 (1 byte changed)' }] },
+              contents: [{ role: 'user', parts: [{ text: 'subagent task: inspect diagnostics' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await runBodyRequest(
+            configured,
+            {
+              contents: [{ role: 'user', parts: [{ text: 'fix the cache bug in proxy' }] }],
+            },
+            false,
+            'generation-test',
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await runBodyRequest(
+            configured,
+            {
+              contents: [],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(captured[0].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(String(captured[0].prompt_cache_key)).not.toContain('fix the cache bug');
+      expect(captured[1].prompt_cache_key).toBe(captured[0].prompt_cache_key);
+      expect(captured[2].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(captured[2].prompt_cache_key).not.toBe(captured[0].prompt_cache_key);
+      expect(captured[3]).not.toHaveProperty('prompt_cache_key');
+      expect(captured[4]).not.toHaveProperty('prompt_cache_key');
+    });
+
+    it.each([400, 422])(
+      'retries once without prompt_cache_key on HTTP %i while preserving stream_options and caching opt-out per (apiUrl, externalModelName)',
+      async (rejectStatus) => {
+        const receivedPayloads: Record<string, unknown>[] = [];
+        const upstream = await serve(async (req, res) => {
+          const payload = await readJsonBody(req);
+          receivedPayloads.push(payload);
+          if (payload.prompt_cache_key !== undefined) {
+            res.writeHead(rejectStatus, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }));
+            return;
+          }
+          res.setHeader('Content-Type', 'text/event-stream');
+          writeSse(res, { id: 'ok', model: 'strict-model', choices: [{ delta: { content: 'Hello' } }] });
+          writeSse(res, { id: 'ok', model: 'strict-model', choices: [{ delta: {}, finish_reason: 'stop' }] });
+          writeSse(res, '[DONE]');
+          res.end();
+        });
+
+        const configured = makeModel(upstream, { externalModelName: 'strict-model', maxRetries: 0 });
+
+        const first = await runProxyRequest(configured, true, true);
+        expect(first.status).toBe(200);
+        expect(receivedPayloads).toHaveLength(2);
+        expect(receivedPayloads[0].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+        expect(receivedPayloads[0].stream_options).toEqual({ include_usage: true });
+        expect(receivedPayloads[1]).not.toHaveProperty('prompt_cache_key');
+        expect(receivedPayloads[1].stream_options).toEqual({ include_usage: true });
+
+        const second = await runProxyRequest(configured, true, true);
+        expect(second.status).toBe(200);
+        expect(receivedPayloads).toHaveLength(3);
+        expect(receivedPayloads[2]).not.toHaveProperty('prompt_cache_key');
+        expect(receivedPayloads[2].stream_options).toEqual({ include_usage: true });
+
+        const otherModel = makeModel(upstream, { externalModelName: 'other-strict-model', maxRetries: 0 });
+        const third = await runProxyRequest(otherModel, true, true);
+        expect(third.status).toBe(200);
+        expect(receivedPayloads).toHaveLength(5);
+        expect(receivedPayloads[3].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+        expect(receivedPayloads[4]).not.toHaveProperty('prompt_cache_key');
+      },
+    );
+
+    it('strips prompt_cache_key and stream_options sequentially when upstream rejects one field at a time and caches both opt-outs', async () => {
+      const receivedPayloads: Record<string, unknown>[] = [];
+      const upstream = await serve(async (req, res) => {
+        const payload = await readJsonBody(req);
+        receivedPayloads.push(payload);
+        if (payload.prompt_cache_key !== undefined) {
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              detail: [{ loc: ['body', 'prompt_cache_key'], msg: 'Extra inputs are not permitted' }],
+            }),
+          );
+          return;
+        }
+        if (payload.stream_options !== undefined) {
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              detail: [{ loc: ['body', 'stream_options'], msg: 'Extra inputs are not permitted' }],
+            }),
+          );
+          return;
+        }
+        res.setHeader('Content-Type', 'text/event-stream');
+        writeSse(res, { id: 'ok', model: 'pydantic-strict', choices: [{ delta: { content: 'OK' } }] });
+        writeSse(res, { id: 'ok', model: 'pydantic-strict', choices: [{ delta: {}, finish_reason: 'stop' }] });
+        writeSse(res, '[DONE]');
+        res.end();
+      });
+
+      const configured = makeModel(upstream, { externalModelName: 'pydantic-strict', maxRetries: 0 });
+      expect((await runProxyRequest(configured, true, true)).status).toBe(200);
+      expect(receivedPayloads).toHaveLength(3);
+      expect(receivedPayloads[0].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(receivedPayloads[0].stream_options).toEqual({ include_usage: true });
+      expect(receivedPayloads[1]).not.toHaveProperty('prompt_cache_key');
+      expect(receivedPayloads[1].stream_options).toEqual({ include_usage: true });
+      expect(receivedPayloads[2]).not.toHaveProperty('prompt_cache_key');
+      expect(receivedPayloads[2]).not.toHaveProperty('stream_options');
+
+      // Second request skips both rejected fields immediately in one call.
+      expect((await runProxyRequest(configured, true, true)).status).toBe(200);
+      expect(receivedPayloads).toHaveLength(4);
+      expect(receivedPayloads[3]).not.toHaveProperty('prompt_cache_key');
+      expect(receivedPayloads[3]).not.toHaveProperty('stream_options');
+    });
+
+    it('retries non-stream unknown-parameter prompt_cache_key errors without retrying context overflow', async () => {
+      const payloads: Record<string, unknown>[] = [];
+      const strictNonStreamUpstream = await serve(async (req, res) => {
+        const payload = await readJsonBody(req);
+        payloads.push(payload);
+        if (payload.prompt_cache_key !== undefined) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unrecognized request argument supplied: prompt_cache_key' } }));
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'ok',
+            model: 'non-stream-strict',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+
+      const strictModel = makeModel(strictNonStreamUpstream, {
+        externalModelName: 'non-stream-strict',
+        maxRetries: 0,
+      });
+      expect((await runProxyRequest(strictModel, false, true)).status).toBe(200);
+      expect(payloads).toHaveLength(2);
+      expect(payloads[0].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(payloads[1]).not.toHaveProperty('prompt_cache_key');
+
+      expect((await runProxyRequest(strictModel, false, true)).status).toBe(200);
+      expect(payloads).toHaveLength(3);
+      expect(payloads[2]).not.toHaveProperty('prompt_cache_key');
+
+      let overflowCalls = 0;
+      const overflowUpstream = await serve(async (req, res) => {
+        await readJsonBody(req);
+        overflowCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: { code: 'context_length_exceeded', message: 'maximum context length exceeded' },
+          }),
+        );
+      });
+      const overflowModel = makeModel(overflowUpstream, { externalModelName: 'overflow-model', maxRetries: 0 });
+      expect((await runProxyRequest(overflowModel, false, true)).status).toBe(400);
+      expect((await runProxyRequest(overflowModel, true, true)).status).toBe(400);
+      expect(overflowCalls).toBe(2);
+    });
+
+    it('uses labels.cascade_id as conversation identity fallback for gateway and opencode headers while preserving precedence', async () => {
+      const gatewayHeaders: (string | string[] | undefined)[] = [];
+      const gatewayUpstream = await serve(async (req, res) => {
+        gatewayHeaders.push(req.headers['x-antigravity-conversation-id']);
+        await readJsonBody(req);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          }),
+        );
+      });
+      const gatewayModel = makeModel(`${gatewayUpstream}/v1beta`, {
+        provider: 'google',
+        apiFormat: 'google',
+        gateway: true,
+        maxRetries: 0,
+      });
+
+      expect(
+        (
+          await runBodyRequest(
+            gatewayModel,
+            {
+              labels: { cascade_id: 'cascade-gw-1' },
+              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await runBodyRequest(
+            gatewayModel,
+            {
+              conversationId: 'conv-explicit-1',
+              labels: { cascade_id: 'cascade-gw-1' },
+              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+
+      expect(gatewayHeaders[0]).toBe(createHash('sha256').update('cascade-gw-1').digest('hex'));
+      expect(gatewayHeaders[1]).toBe(createHash('sha256').update('conv-explicit-1').digest('hex'));
+
+      const opencodeHeaders: (string | string[] | undefined)[] = [];
+      const opencodeUpstream = await serve(async (req, res) => {
+        opencodeHeaders.push(req.headers['x-opencode-session']);
+        await readJsonBody(req);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'ok',
+            model: 'free-model',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+      const opencodeModel = makeModel(opencodeUpstream, {
+        provider: 'opencode',
+        apiFormat: 'openai',
+        apiKey: '',
+        externalModelName: 'free-model',
+        maxRetries: 0,
+      });
+
+      expect(
+        (
+          await runBodyRequest(
+            opencodeModel,
+            {
+              labels: { cascade_id: 'cascade-oc-1' },
+              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+      expect(opencodeHeaders[0]).toBe(createHash('sha256').update('cascade-oc-1').digest('hex'));
+    });
+
+    it('handles unnamed unknown-parameter errors, non-stream generic/empty 400, extraBody rejections, and fallback isolation', async () => {
+      // Branch 4: non-stream unnamed unknown-parameter error (no mention of prompt_cache_key) -> retries once & caches opt-out.
+      const genericUnknownPayloads: Record<string, unknown>[] = [];
+      const genericUnknownUpstream = await serve(async (req, res) => {
+        const payload = await readJsonBody(req);
+        genericUnknownPayloads.push(payload);
+        if (payload.prompt_cache_key !== undefined) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Additional properties are not allowed' } }));
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'ok',
+            model: 'unnamed-strict',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+      const unnamedModel = makeModel(genericUnknownUpstream, { externalModelName: 'unnamed-strict', maxRetries: 0 });
+      expect((await runProxyRequest(unnamedModel, false, true)).status).toBe(200);
+      expect(genericUnknownPayloads).toHaveLength(2);
+      expect(genericUnknownPayloads[0].prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(genericUnknownPayloads[1]).not.toHaveProperty('prompt_cache_key');
+      expect((await runProxyRequest(unnamedModel, false, true)).status).toBe(200);
+      expect(genericUnknownPayloads).toHaveLength(3);
+      expect(genericUnknownPayloads[2]).not.toHaveProperty('prompt_cache_key');
+
+      // Non-stream generic 400 ('Invalid prompt') and empty 400 body must never retry (attempts === 1 each).
+      let genericCalls = 0;
+      const generic400Upstream = await serve(async (req, res) => {
+        await readJsonBody(req);
+        genericCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        if (genericCalls === 1) res.end(JSON.stringify({ error: { message: 'Invalid prompt' } }));
+        else res.end();
+      });
+      const generic400Model = makeModel(generic400Upstream, { externalModelName: 'generic-400', maxRetries: 0 });
+      expect((await runProxyRequest(generic400Model, false, true)).status).toBe(400);
+      expect((await runProxyRequest(generic400Model, false, true)).status).toBe(400);
+      expect(genericCalls).toBe(2);
+
+      // User extraBody.stream_options rejected by upstream must not trigger spurious prompt_cache_key retry.
+      let extraStreamCalls = 0;
+      const extraStreamUpstream = await serve(async (req, res) => {
+        await readJsonBody(req);
+        extraStreamCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: stream_options' } }));
+      });
+      const extraStreamModel = makeModel(extraStreamUpstream, {
+        externalModelName: 'extra-stream-model',
+        extraBody: { stream_options: { include_usage: true } },
+        maxRetries: 0,
+      });
+      expect((await runProxyRequest(extraStreamModel, true, true)).status).toBe(400);
+      expect(extraStreamCalls).toBe(1);
+
+      // User extraBody.prompt_cache_key rejected by upstream must not trigger spurious stream_options retry.
+      let extraKeyCalls = 0;
+      const extraKeyUpstream = await serve(async (req, res) => {
+        await readJsonBody(req);
+        extraKeyCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }));
+      });
+      const extraKeyModel = makeModel(extraKeyUpstream, {
+        externalModelName: 'extra-key-model',
+        extraBody: { prompt_cache_key: 'user-explicit' },
+        maxRetries: 0,
+      });
+      expect((await runProxyRequest(extraKeyModel, true, true)).status).toBe(400);
+      expect(extraKeyCalls).toBe(1);
+
+      // Fallback model in chain gets its own prompt_cache_key and fresh retry flags.
+      const fallbackPayloads: { path?: string; payload: Record<string, unknown> }[] = [];
+      const fallbackUpstream = await serve(async (req, res) => {
+        const payload = await readJsonBody(req);
+        fallbackPayloads.push({ path: req.url, payload });
+        if (req.url?.startsWith('/primary')) {
+          if (payload.prompt_cache_key !== undefined) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }));
+            return;
+          }
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Service unavailable' } }));
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'ok',
+            model: 'fallback-model',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+      const fallbackModel = makeModel(`${fallbackUpstream}/fallback`, {
+        externalModelName: 'fallback-model',
+        maxRetries: 0,
+      });
+      const primaryModel = makeModel(`${fallbackUpstream}/primary`, {
+        externalModelName: 'primary-model',
+        fallbackModels: [fallbackModel.name],
+        maxRetries: 0,
+      });
+      const fbRes = await runBodyRequest(
+        primaryModel,
+        {
+          labels: { cascade_id: 'shared-cascade-fb' },
+          contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+        },
+        false,
+        'request',
+        [primaryModel, fallbackModel],
+      );
+      expect(fbRes.status).toBe(200);
+      expect(fallbackPayloads).toHaveLength(3);
+      expect(fallbackPayloads[0].payload.prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(fallbackPayloads[1].payload).not.toHaveProperty('prompt_cache_key');
+      expect(fallbackPayloads[2].payload.prompt_cache_key).toMatch(UUID_V5_PATTERN);
+      expect(fallbackPayloads[2].payload.prompt_cache_key).not.toBe(fallbackPayloads[0].payload.prompt_cache_key);
+    });
+
+    it('derives bounded, safe prompt_cache_key across empty parts, large media, circular parts, apiUrl isolation, and blank ID precedence', () => {
+      const apiA = 'http://127.0.0.1:57756/v1';
+      const apiB = 'http://127.0.0.1:20130/v1';
+
+      // Empty / whitespace / non-object parts must return undefined rather than colliding on a fixed UUID.
+      expect(deriveOpenAIPromptCacheKey({ contents: [{ role: 'user', parts: [{ text: '' }] }] }, apiA, 'm')).toBeUndefined();
+      expect(
+        deriveOpenAIPromptCacheKey({ contents: [{ role: 'user', parts: [{ text: '   \n\t ' }] }] }, apiA, 'm'),
+      ).toBeUndefined();
+      expect(deriveOpenAIPromptCacheKey({ contents: [{ role: 'user', parts: [{}] }] }, apiA, 'm')).toBeUndefined();
+      expect(
+        deriveOpenAIPromptCacheKey(
+          { contents: [{ role: 'user', parts: [{ inlineData: {} }, { fileData: {} }] }] },
+          apiA,
+          'm',
+        ),
+      ).toBeUndefined();
+
+      // Skips empty initial user turn to hash the first real user prompt.
+      const realKey = deriveOpenAIPromptCacheKey(
+        { contents: [{ role: 'user', parts: [{ text: 'real prompt' }] }] },
+        apiA,
+        'm',
+      );
+      const skippedEmptyKey = deriveOpenAIPromptCacheKey(
+        {
+          contents: [
+            { role: 'user', parts: [{ text: '' }] },
+            { role: 'user', parts: [{ text: 'real prompt' }] },
+          ],
+        },
+        apiA,
+        'm',
+      );
+      expect(realKey).toMatch(UUID_V5_PATTERN);
+      expect(skippedEmptyKey).toBe(realKey);
+
+      // apiUrl isolation & explicit identity precedence with blank-string fallback.
+      expect(
+        deriveOpenAIPromptCacheKey({ labels: { cascade_id: 'id-1' } }, apiA, 'm'),
+      ).not.toBe(deriveOpenAIPromptCacheKey({ labels: { cascade_id: 'id-1' } }, apiB, 'm'));
+
+      const fromCascade = deriveOpenAIPromptCacheKey(
+        { labels: { cascade_id: 'c1' }, conversationId: 'conv1', sessionId: 's1' },
+        apiA,
+        'm',
+      );
+      const onlyCascade = deriveOpenAIPromptCacheKey({ labels: { cascade_id: 'c1' } }, apiA, 'm');
+      expect(fromCascade).toBe(onlyCascade);
+
+      const blankCascadeFallsToSession = deriveOpenAIPromptCacheKey(
+        { labels: { cascade_id: '   ' }, conversationId: '  ', sessionId: 's1' },
+        apiA,
+        'm',
+      );
+      const onlySession = deriveOpenAIPromptCacheKey({ sessionId: 's1' }, apiA, 'm');
+      expect(blankCascadeFallsToSession).toBe(onlySession);
+
+      // Large media (inlineData / data: fileUri), circular custom parts, and huge empty-part arrays remain bounded and safe.
+      const largeInlineA = deriveOpenAIPromptCacheKey(
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ inlineData: { mimeType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) } }],
+            },
+          ],
+        },
+        apiA,
+        'm',
+      );
+      const largeInlineB = deriveOpenAIPromptCacheKey(
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ inlineData: { mimeType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024 + 1) } }],
+            },
+          ],
+        },
+        apiA,
+        'm',
+      );
+      expect(largeInlineA).toMatch(UUID_V5_PATTERN);
+      expect(largeInlineB).toMatch(UUID_V5_PATTERN);
+      expect(largeInlineA).not.toBe(largeInlineB);
+
+      const largeFileDataKey = deriveOpenAIPromptCacheKey(
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ fileData: { mimeType: 'application/pdf', fileUri: `data:application/pdf;base64,${'B'.repeat(2 * 1024 * 1024)}` } }],
+            },
+          ],
+        },
+        apiA,
+        'm',
+      );
+      expect(largeFileDataKey).toMatch(UUID_V5_PATTERN);
+
+      const circularPart: Record<string, unknown> = { customTag: 'cycle-safe' };
+      circularPart.self = circularPart;
+      const circularKey = deriveOpenAIPromptCacheKey(
+        { contents: [{ role: 'user', parts: [circularPart] }] },
+        apiA,
+        'm',
+      );
+      expect(circularKey).toMatch(UUID_V5_PATTERN);
+
+      const manyEmptyParts = Array.from({ length: 10_000 }, () => ({}));
+      expect(
+        deriveOpenAIPromptCacheKey({ contents: [{ role: 'user', parts: manyEmptyParts }] }, apiA, 'm'),
+      ).toBeUndefined();
+    });
+
+    it('uses labels.cascade_id fallback when sessionId and conversationId are blank for gateway and opencode', async () => {
+      const gatewayHeaders: (string | string[] | undefined)[] = [];
+      const gatewayUpstream = await serve(async (req, res) => {
+        gatewayHeaders.push(req.headers['x-antigravity-conversation-id']);
+        await readJsonBody(req);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          }),
+        );
+      });
+      const gatewayModel = makeModel(`${gatewayUpstream}/v1beta`, {
+        provider: 'google',
+        apiFormat: 'google',
+        gateway: true,
+        maxRetries: 0,
+      });
+
+      expect(
+        (
+          await runBodyRequest(
+            gatewayModel,
+            {
+              conversationId: '   ',
+              sessionId: '   ',
+              labels: { cascade_id: 'cascade-blank-fallback' },
+              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+            },
+            false,
+          )
+        ).status,
+      ).toBe(200);
+      expect(gatewayHeaders[0]).toBe(createHash('sha256').update('cascade-blank-fallback').digest('hex'));
     });
   });
 });

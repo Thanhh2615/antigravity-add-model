@@ -347,6 +347,139 @@ describe('compaction provider options', () => {
     });
   });
 
+  it('preserves max/ultra reasoning_effort for DeepSeek and custom OpenAI-compatible gateways while keeping official OpenAI and OpenRouter clamps', () => {
+    // DeepSeek V4.1 Flash via custom gateway (declares max, does not declare xhigh)
+    const deepseekMax = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'http://127.0.0.1:20130/v1',
+        externalModelName: 'o2a/deepseek-v4.1-flash-free',
+        reasoningEffort: 'max',
+        supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      }),
+      'openai',
+      true,
+    );
+    expect(deepseekMax.reasoning_effort).toBe('max');
+
+    // Cockpit Codex 6.2 Sol via custom gateway (declares max & ultra)
+    const codexMax = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'http://localhost:57756/v1',
+        externalModelName: 'gpt-6.2-sol',
+        reasoningEffort: 'max',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      }),
+      'openai',
+      true,
+    );
+    expect(codexMax.reasoning_effort).toBe('max');
+
+    const codexUltra = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'http://localhost:57756/v1',
+        externalModelName: 'gpt-6.2-sol',
+        reasoningEffort: 'ultra',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      }),
+      'openai',
+      true,
+    );
+    expect(codexUltra.reasoning_effort).toBe('ultra');
+
+    // Custom non-OpenAI gateway without explicit supportedReasoningEfforts still preserves max/ultra
+    const customUndeclared = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'http://127.0.0.1:20130/v1',
+        externalModelName: 'o2a/deepseek-v4.1-flash-free',
+        reasoningEffort: 'max',
+      }),
+      'openai',
+      false,
+    );
+    expect(customUndeclared.reasoning_effort).toBe('max');
+
+    // Explicit supportedReasoningEfforts on provider='openai' is honored
+    const openaiDeclared = applyRequestOptions(
+      {},
+      model({
+        provider: 'openai',
+        apiUrl: 'http://localhost:57756/v1',
+        externalModelName: 'gpt-6.2-sol',
+        reasoningEffort: 'ultra',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      }),
+      'openai',
+      false,
+    );
+    expect(openaiDeclared.reasoning_effort).toBe('ultra');
+
+    // Custom provider pointing at official api.openai.com (including :443 / whitespace) without declaration clamps gpt-5 -> xhigh
+    const officialUrlUndeclared = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: '  https://api.openai.com:443/v1/chat/completions  ',
+        externalModelName: 'gpt-5',
+        reasoningEffort: 'max',
+      }),
+      'openai',
+      false,
+    );
+    expect(officialUrlUndeclared.reasoning_effort).toBe('xhigh');
+
+    // Empty or malformed apiUrl on a custom provider fails safe and preserves max without throwing
+    const malformedUrlCustom = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'not-a-valid-url',
+        externalModelName: 'o2a/deepseek-v4.1-flash-free',
+        reasoningEffort: 'max',
+      }),
+      'openai',
+      false,
+    );
+    expect(malformedUrlCustom.reasoning_effort).toBe('max');
+
+    // Undeclared o3-mini on custom gateway still clamps safely to high
+    const customO3Undeclared = applyRequestOptions(
+      {},
+      model({
+        provider: 'custom',
+        apiUrl: 'http://localhost:57756/v1',
+        externalModelName: 'openai/o3-mini',
+        reasoningEffort: 'ultra',
+      }),
+      'openai',
+      false,
+    );
+    expect(customO3Undeclared.reasoning_effort).toBe('high');
+
+    // OpenRouter unified reasoning caps at xhigh even when max/ultra is declared
+    const openRouterDeclared = applyRequestOptions(
+      {},
+      model({
+        provider: 'openrouter',
+        apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
+        externalModelName: 'deepseek/deepseek-v4.1-flash',
+        reasoningEffort: 'max',
+        supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      }),
+      'openai',
+      false,
+    );
+    expect(openRouterDeclared.reasoning).toEqual({ effort: 'xhigh', enabled: true });
+    expect(openRouterDeclared.reasoning_effort).toBeUndefined();
+  });
+
   it('exports estimateRequestTokens over systemInstruction, tools, contents, and fixed image/PDF budgets', () => {
     const fn = (requestOptions as { estimateRequestTokens?: (b: GeminiBody) => number }).estimateRequestTokens;
     expect(typeof fn).toBe('function');

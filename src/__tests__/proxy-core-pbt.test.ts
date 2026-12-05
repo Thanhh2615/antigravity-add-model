@@ -591,13 +591,15 @@ describe('proxy-core deterministic property-based tests (180 trials w/ shrinking
   });
 
   it('catalog parity: groupedModels effort families and provider/thinking metadata invariants (180 trials)', () => {
-    const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+    const EFFORT_SUFFIXES = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
     const EFFORT_LABELS: Record<(typeof EFFORT_SUFFIXES)[number], string> = {
+      minimal: 'Minimal',
       low: 'Low',
       medium: 'Medium',
       high: 'High',
       xhigh: 'Extra',
       max: 'Max',
+      ultra: 'Ultra',
     };
 
     interface GroupCase {

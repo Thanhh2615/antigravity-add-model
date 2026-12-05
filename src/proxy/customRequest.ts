@@ -50,18 +50,209 @@ export interface PreparedSubagentRequestInput {
 
 const circuits = new CircuitBreaker();
 const controllers = new Set<AbortController>();
-const STREAM_USAGE_OPT_OUT_MAX = 256;
+const COMPAT_OPT_OUT_MAX = 256;
 const streamUsageOptOut = new Set<string>();
-function streamUsageOptOutKey(apiUrl: string, externalModelName: string): string {
+const promptCacheKeyOptOut = new Set<string>();
+const PROMPT_CACHE_KEY_DOMAIN = 'antigravity-add-model:openai-prompt-cache-key:v1';
+const FALLBACK_FINGERPRINT_CHAR_LIMIT = 16_384;
+const MAX_FINGERPRINT_CONTENTS = 16;
+const MAX_FINGERPRINT_PARTS = 64;
+const MAX_FINGERPRINT_DEPTH = 6;
+const MAX_FINGERPRINT_NODES = 128;
+const MAX_MEDIA_MIME_CHARS = 128;
+const MAX_MEDIA_SAMPLE_CHARS = 512;
+
+function compatOptOutKey(apiUrl: string, externalModelName: string): string {
   return `${apiUrl}\0${externalModelName}`;
 }
-function markStreamUsageUnsupported(key: string): void {
-  if (streamUsageOptOut.has(key)) streamUsageOptOut.delete(key);
-  streamUsageOptOut.add(key);
-  if (streamUsageOptOut.size > STREAM_USAGE_OPT_OUT_MAX) {
-    const oldest = streamUsageOptOut.values().next().value;
-    if (oldest !== undefined) streamUsageOptOut.delete(oldest);
+function hasCompatFieldUnsupported(cache: Set<string>, key: string): boolean {
+  if (!cache.has(key)) return false;
+  cache.delete(key);
+  cache.add(key);
+  return true;
+}
+function markCompatFieldUnsupported(cache: Set<string>, key: string): void {
+  if (cache.has(key)) cache.delete(key);
+  cache.add(key);
+  if (cache.size > COMPAT_OPT_OUT_MAX) {
+    const oldest = cache.values().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
+}
+
+function nonEmptyTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+}
+
+function getLabelCascadeId(body: GeminiBody): string | undefined {
+  const labels = body.labels;
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return undefined;
+  return nonEmptyTrimmedString((labels as Record<string, unknown>).cascade_id);
+}
+
+function isInitialUserContent(item: { role?: string; parts?: { functionResponse?: unknown }[] } | undefined): boolean {
+  if (!item || (item.role !== undefined && item.role !== 'user')) return false;
+  return Array.isArray(item.parts) && item.parts.some((part) => part && !part.functionResponse);
+}
+
+function feedBoundedCustomValue(
+  value: unknown,
+  feed: (tag: string, text: string) => void,
+  budget: { nodes: number; remaining: () => number },
+  seen: WeakSet<object>,
+  depth: number,
+): void {
+  if (budget.remaining() <= 0 || budget.nodes <= 0 || depth > MAX_FINGERPRINT_DEPTH) return;
+  if (value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.trim().length > 0) feed('str', value);
+    return;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    feed('prim', String(value));
+    return;
+  }
+  if (typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  budget.nodes -= 1;
+  if (Array.isArray(value)) {
+    const limit = Math.min(value.length, MAX_FINGERPRINT_PARTS);
+    for (let i = 0; i < limit && budget.remaining() > 0 && budget.nodes > 0; i++) {
+      feedBoundedCustomValue(value[i], feed, budget, seen, depth + 1);
+    }
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const limit = Math.min(keys.length, MAX_FINGERPRINT_PARTS);
+  for (let i = 0; i < limit && budget.remaining() > 0 && budget.nodes > 0; i++) {
+    const key = keys[i];
+    const entry = record[key];
+    if (entry === undefined) continue;
+    if (typeof entry === 'string' && entry.trim().length === 0) continue;
+    feed('key', key);
+    feedBoundedCustomValue(entry, feed, budget, seen, depth + 1);
+  }
+}
+
+function fingerprintUserParts(parts: readonly unknown[]): string | undefined {
+  const hash = createHash('sha256');
+  let remaining = FALLBACK_FINGERPRINT_CHAR_LIMIT;
+  let hasSignal = false;
+  const feed = (tag: string, value: string): void => {
+    if (remaining <= 0 || !value) return;
+    const slice = value.slice(0, remaining);
+    remaining -= slice.length;
+    hash.update(tag);
+    hash.update('\0');
+    hash.update(slice);
+    hash.update('\0');
+    hasSignal = true;
+  };
+  const limit = Math.min(parts.length, MAX_FINGERPRINT_PARTS);
+  for (let i = 0; i < limit && remaining > 0; i++) {
+    const rawPart = parts[i];
+    if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+    const part = rawPart as Record<string, unknown>;
+    if (typeof part.text === 'string') {
+      if (part.text.trim().length > 0) feed('text', part.text);
+      if (Object.keys(part).every((key) => key === 'text' || key === 'thought')) continue;
+    }
+    if (part.inlineData && typeof part.inlineData === 'object' && !Array.isArray(part.inlineData)) {
+      const inline = part.inlineData as { mimeType?: unknown; data?: unknown };
+      const mime = typeof inline.mimeType === 'string' ? inline.mimeType.slice(0, MAX_MEDIA_MIME_CHARS) : '';
+      const data = typeof inline.data === 'string' ? inline.data : '';
+      if (mime || data) feed('inlineData', `${mime}:${data.length}:${data.slice(0, MAX_MEDIA_SAMPLE_CHARS)}`);
+      continue;
+    }
+    if (part.fileData && typeof part.fileData === 'object' && !Array.isArray(part.fileData)) {
+      const file = part.fileData as { mimeType?: unknown; fileUri?: unknown };
+      const mime = typeof file.mimeType === 'string' ? file.mimeType.slice(0, MAX_MEDIA_MIME_CHARS) : '';
+      const uri = typeof file.fileUri === 'string' ? file.fileUri : '';
+      if (mime || uri) feed('fileData', `${mime}:${uri.length}:${uri.slice(0, MAX_MEDIA_SAMPLE_CHARS)}`);
+      continue;
+    }
+    const budget = { nodes: MAX_FINGERPRINT_NODES, remaining: () => remaining };
+    feedBoundedCustomValue(part, feed, budget, new WeakSet<object>(), 0);
+  }
+  return hasSignal ? hash.digest('hex') : undefined;
+}
+
+function fingerprintInitialUserMessage(body: GeminiBody): string | undefined {
+  const contents = body.contents;
+  if (!Array.isArray(contents) || contents.length === 0) return undefined;
+  const maxItems = Math.min(contents.length, MAX_FINGERPRINT_CONTENTS);
+  for (let i = 0; i < maxItems; i++) {
+    const item = contents[i];
+    if (!isInitialUserContent(item)) continue;
+    const digest = fingerprintUserParts(item.parts || []);
+    if (digest) return digest;
+  }
+  for (let i = 0; i < maxItems; i++) {
+    const item = contents[i];
+    if (
+      !item ||
+      (item.role !== undefined && item.role !== 'user') ||
+      !Array.isArray(item.parts) ||
+      item.parts.length === 0
+    ) {
+      continue;
+    }
+    const digest = fingerprintUserParts(item.parts);
+    if (digest) return digest;
+  }
+  return undefined;
+}
+
+function resolvePromptCacheIdentity(body: GeminiBody): [string, string] | undefined {
+  const cascadeId = getLabelCascadeId(body);
+  if (cascadeId) return ['cascade_id', cascadeId];
+  const conversationId = nonEmptyTrimmedString(body.conversationId);
+  if (conversationId) return ['conversationId', conversationId];
+  const sessionId = nonEmptyTrimmedString(body.sessionId);
+  if (sessionId) return ['sessionId', sessionId];
+  const fallback = fingerprintInitialUserMessage(body);
+  return fallback ? ['first_user', fallback] : undefined;
+}
+
+function formatUuidV5FromDigest(digest: Buffer): string {
+  const bytes = Buffer.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function deriveOpenAIPromptCacheKey(
+  body: GeminiBody,
+  apiUrl: string,
+  externalModelName: string,
+): string | undefined {
+  const identity = resolvePromptCacheIdentity(body);
+  if (!identity) return undefined;
+  const digest = createHash('sha256')
+    .update(JSON.stringify([PROMPT_CACHE_KEY_DOMAIN, apiUrl, externalModelName, identity[0], identity[1]]))
+    .digest();
+  return formatUuidV5FromDigest(digest);
+}
+
+function isUnknownParameterErrorBody(errorBody: string): boolean {
+  return (
+    /\bprompt_cache_key\b/i.test(errorBody) ||
+    /\b(?:unknown|unrecognized|unsupported|unexpected|extraneous|disallowed|forbidden)\s+(?:parameter|field|argument|property|key|input|keyword)/i.test(
+      errorBody,
+    ) ||
+    /extra\s+(?:inputs|fields|parameters|properties)\s+(?:are\s+)?not\s+(?:permitted|allowed)/i.test(errorBody) ||
+    /additional\s+properties\s+(?:are\s+)?not\s+allowed/i.test(errorBody) ||
+    /unrecognized\s+request\s+argument/i.test(errorBody)
+  );
 }
 const counts = {
   requests: 0,
@@ -82,6 +273,7 @@ export function stopCustomRequests(): void {
   for (const controller of controllers) controller.abort();
   reasoningReplayCache.clear();
   streamUsageOptOut.clear();
+  promptCacheKeyOptOut.clear();
 }
 
 function defaultRpcStatus(httpStatus: number): string {
@@ -662,15 +854,15 @@ export async function runCustomModelRequest(
   let effectiveModel = primary;
   let currentFormat: ApiFormat = resolveApiFormat(primary.provider, primary.apiFormat);
   const rawConversationId =
-    (originalBody.labels as Record<string, unknown> | undefined)?.cascade_id ??
-    originalBody.conversationId ??
-    originalBody.sessionId;
+    getLabelCascadeId(originalBody) ??
+    nonEmptyTrimmedString(originalBody.conversationId) ??
+    nonEmptyTrimmedString(originalBody.sessionId);
   const diagnostic = beginDiagnosticRequest({
     model: primary.name,
     provider: primary.provider,
     stream: isStream,
     kind,
-    conversationId: typeof rawConversationId === 'string' ? rawConversationId : undefined,
+    conversationId: rawConversationId,
   });
   let lastHeaderLatencyMs: number | undefined;
 
@@ -721,6 +913,7 @@ export async function runCustomModelRequest(
         let retryCount = 0;
         const maxIterations = retries + Math.max(0, accountCount - 1) + 1;
         let retriedWithoutStreamOptions = false;
+        let retriedWithoutPromptCacheKey = false;
 
         for (let iter = 0; iter < maxIterations; iter++) {
           const stateKey = randomUUID();
@@ -775,22 +968,36 @@ export async function runCustomModelRequest(
             const format = resolveApiFormat(model.provider, model.apiFormat);
             currentFormat = format;
             const externalName = model.externalModelName || model.name.replace(/^models\//, '');
-            const optOutKey = streamUsageOptOutKey(model.apiUrl, externalName);
+            const optOutKey = compatOptOutKey(model.apiUrl, externalName);
             const userSetStreamOptions =
               model.extraBody !== undefined && Object.prototype.hasOwnProperty.call(model.extraBody, 'stream_options');
+            const userSetPromptCacheKey =
+              model.extraBody !== undefined && Object.prototype.hasOwnProperty.call(model.extraBody, 'prompt_cache_key');
             const shouldInjectStreamUsage =
               format === 'openai' &&
               isStream &&
               !userSetStreamOptions &&
               !retriedWithoutStreamOptions &&
-              !streamUsageOptOut.has(optOutKey);
+              !hasCompatFieldUnsupported(streamUsageOptOut, optOutKey);
+            const derivedPromptCacheKey =
+              format === 'openai' &&
+              kind !== 'generation-test' &&
+              !userSetPromptCacheKey &&
+              !retriedWithoutPromptCacheKey &&
+              !hasCompatFieldUnsupported(promptCacheKeyOptOut, optOutKey)
+                ? deriveOpenAIPromptCacheKey(originalBody, model.apiUrl, externalName)
+                : undefined;
+            const shouldInjectPromptCacheKey = derivedPromptCacheKey !== undefined;
             if (cloudCode) {
-              const identity = originalBody.sessionId || originalBody.conversationId;
+              const identity =
+                nonBlankString(originalBody.sessionId) ??
+                nonBlankString(originalBody.conversationId) ??
+                getLabelCascadeId(originalBody);
               accountLease = await acquireGoogleAccount(
                 model.name,
                 model.googleAccounts || [],
                 model.googlePool,
-                typeof identity === 'string' ? identity : undefined,
+                identity,
                 externalName.replace(/^models\//, ''),
                 model.apiUrl,
               );
@@ -852,7 +1059,7 @@ export async function runCustomModelRequest(
                 format,
                 isStream,
                 compactionEffort,
-                { includeStreamUsage: shouldInjectStreamUsage },
+                { includeStreamUsage: shouldInjectStreamUsage, promptCacheKey: derivedPromptCacheKey },
               );
               const target =
                 cloudCode || model.rawUrl
@@ -878,16 +1085,21 @@ export async function runCustomModelRequest(
                 payload = { model: externalName, ...(project ? { project } : {}), request: payload };
               }
               if (opencode) {
-                const identity = originalBody.sessionId || originalBody.conversationId;
+                const identity =
+                  nonBlankString(originalBody.sessionId) ??
+                  nonBlankString(originalBody.conversationId) ??
+                  getLabelCascadeId(originalBody);
                 // Preserve conversation affinity without putting arbitrary Unicode or control characters in a header.
-                headers['x-opencode-session'] =
-                  typeof identity === 'string' && identity.trim()
-                    ? createHash('sha256').update(identity).digest('hex')
-                    : requestId;
+                headers['x-opencode-session'] = identity
+                  ? createHash('sha256').update(identity).digest('hex')
+                  : requestId;
               }
               if (model.gateway) {
-                const identity = originalBody.conversationId || originalBody.sessionId;
-                if (typeof identity === 'string' && identity.trim()) {
+                const identity =
+                  nonBlankString(originalBody.conversationId) ??
+                  nonBlankString(originalBody.sessionId) ??
+                  getLabelCascadeId(originalBody);
+                if (identity) {
                   // Stable across turns and safe as a header, even when callers use Unicode/control characters.
                   headers['x-antigravity-conversation-id'] = createHash('sha256').update(identity).digest('hex');
                 }
@@ -956,21 +1168,47 @@ export async function runCustomModelRequest(
             lastHeaderLatencyMs = headerLatencyMs;
             const status = upstream.statusCode || 502;
             if (status < 200 || status >= 300) {
-              if (
-                (status === 400 || status === 422) &&
-                shouldInjectStreamUsage &&
-                !retriedWithoutStreamOptions &&
-                !res.headersSent &&
-                !upstreamOutput
-              ) {
-                upstream.destroy();
-                retriedWithoutStreamOptions = true;
-                iter -= 1;
-                continue;
-              }
               const shouldReadBody =
                 [400, 401, 403, 404, 413, 422, 429, 529].includes(status) || status >= 500;
               const errorBody = shouldReadBody ? await boundedErrorBody(upstream) : '';
+              const errorFields = errorBody ? extractErrorFields(errorBody) : undefined;
+              const isOverflowError =
+                errorFields !== undefined &&
+                isContextOverflowText([...errorFields.texts, errorFields.rawText].join(' '), errorFields.safeIdentifiers);
+              if (
+                (status === 400 || status === 422) &&
+                (shouldInjectStreamUsage || shouldInjectPromptCacheKey) &&
+                !res.headersSent &&
+                !upstreamOutput &&
+                !isOverflowError
+              ) {
+                const mentionsStreamOptions = /\bstream_options\b|include_usage/i.test(errorBody);
+                const mentionsPromptCacheKey = /\bprompt_cache_key\b/i.test(errorBody);
+                let strippedCompatField = false;
+                if (shouldInjectPromptCacheKey && mentionsPromptCacheKey && !mentionsStreamOptions) {
+                  retriedWithoutPromptCacheKey = true;
+                  strippedCompatField = true;
+                } else if (shouldInjectStreamUsage && mentionsStreamOptions && !mentionsPromptCacheKey) {
+                  retriedWithoutStreamOptions = true;
+                  strippedCompatField = true;
+                } else if (shouldInjectStreamUsage && !(mentionsPromptCacheKey && !shouldInjectPromptCacheKey)) {
+                  retriedWithoutStreamOptions = true;
+                  if (shouldInjectPromptCacheKey) retriedWithoutPromptCacheKey = true;
+                  strippedCompatField = true;
+                } else if (
+                  shouldInjectPromptCacheKey &&
+                  !mentionsStreamOptions &&
+                  isUnknownParameterErrorBody(errorBody)
+                ) {
+                  retriedWithoutPromptCacheKey = true;
+                  strippedCompatField = true;
+                }
+                if (strippedCompatField) {
+                  upstream.destroy();
+                  iter -= 1;
+                  continue;
+                }
+              }
               const decision =
                 cloudCode && isGoogleQuotaFailure(status, errorBody)
                   ? classifyGoogleRateLimit(errorBody, upstream.headers['retry-after'])
@@ -985,7 +1223,10 @@ export async function runCustomModelRequest(
               });
             }
             if (retriedWithoutStreamOptions) {
-              markStreamUsageUnsupported(optOutKey);
+              markCompatFieldUnsupported(streamUsageOptOut, optOutKey);
+            }
+            if (retriedWithoutPromptCacheKey) {
+              markCompatFieldUnsupported(promptCacheKeyOptOut, optOutKey);
             }
 
             const decoded = openDecodedStream(upstream);

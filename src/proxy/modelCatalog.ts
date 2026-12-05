@@ -166,15 +166,20 @@ export function mergeOrchestratorModelRoles(
   };
 }
 
-const EFFORT_SUFFIX_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const EFFORT_SUFFIX_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 type EffortSuffix = (typeof EFFORT_SUFFIX_ORDER)[number];
+const EFFORT_SUFFIX_PATTERN = EFFORT_SUFFIX_ORDER.join('|');
+const EFFORT_SLUG_REGEX = new RegExp(`^(.+)-(${EFFORT_SUFFIX_PATTERN})$`);
+const EFFORT_LABEL_REGEX = new RegExp(`\\s*\\((${EFFORT_SUFFIX_PATTERN})(?:\\s+thinking)?\\)\\s*$`, 'i');
 
 const THINKING_DISPLAY_NAME: Record<EffortSuffix, string> = {
+  minimal: 'Minimal',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'Extra',
   max: 'Max',
+  ultra: 'Ultra',
 };
 
 function buildCustomGroupedModels(
@@ -183,7 +188,7 @@ function buildCustomGroupedModels(
 ): Record<string, unknown> {
   const buckets = new Map<string, Map<EffortSuffix, CatalogEntry>>();
   for (const entry of entries) {
-    const match = entry.slug.match(/^(.+)-(low|medium|high|xhigh|max)$/);
+    const match = entry.slug.match(EFFORT_SLUG_REGEX);
     if (!match) continue;
     const groupKey = match[1];
     const suffix = match[2] as EffortSuffix;
@@ -205,7 +210,7 @@ function buildCustomGroupedModels(
       typeof firstEntry.mapEntry.displayName === 'string' && firstEntry.mapEntry.displayName
         ? firstEntry.mapEntry.displayName
         : groupKey;
-    const stripped = rawLabel.replace(/\s*\((low|medium|high|xhigh|max)(?:\s+thinking)?\)\s*$/i, '').trim();
+    const stripped = rawLabel.replace(EFFORT_LABEL_REGEX, '').trim();
     const defaultThinkingSuffix = orderedSuffixes.includes('medium')
       ? 'medium'
       : orderedSuffixes.includes('high')

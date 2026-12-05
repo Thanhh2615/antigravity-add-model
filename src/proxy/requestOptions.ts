@@ -123,8 +123,24 @@ function stripCompetingReasoningKnobs(result: Record<string, unknown>): Record<s
   return reasoning;
 }
 
+function hasHttpsHost(apiUrl: unknown, expectedHost: string): boolean {
+  if (typeof apiUrl !== 'string') return false;
+  const trimmed = apiUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
 function isOpenRouterEndpoint(model: CustomModel): boolean {
-  return model.provider === 'openrouter' || /^https:\/\/openrouter\.ai(?:\/|$)/i.test(model.apiUrl);
+  return model.provider === 'openrouter' || hasHttpsHost(model.apiUrl, 'openrouter.ai');
+}
+
+function isOfficialOpenAIEndpoint(model: CustomModel): boolean {
+  return model.provider === 'openai' || hasHttpsHost(model.apiUrl, 'api.openai.com');
 }
 
 function mapEffortForOpenAI(model: CustomModel, effort: AnyEffort, openRouter: boolean): string {
@@ -132,8 +148,12 @@ function mapEffortForOpenAI(model: CustomModel, effort: AnyEffort, openRouter: b
     return effort === 'max' || effort === 'ultra' ? 'xhigh' : effort;
   }
   if (effort !== 'max' && effort !== 'ultra') return effort;
-  const name = (model.externalModelName || model.name).toLowerCase();
-  return /(?:^|\/)o(?:1|3|4)(?:$|-)/i.test(name) ? 'high' : 'xhigh';
+  if (Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.includes(effort)) {
+    return effort;
+  }
+  const name = (model.externalModelName || model.name || '').toLowerCase();
+  if (/(?:^|\/)o(?:1|3|4)(?:$|-)/i.test(name)) return 'high';
+  return isOfficialOpenAIEndpoint(model) ? 'xhigh' : effort;
 }
 
 function applyOpenAIReasoning(result: Record<string, unknown>, model: CustomModel, effort: AnyEffort): void {
@@ -421,6 +441,7 @@ export function trimContext(body: GeminiBody, contextWindow?: number, maxOutputT
 
 export interface RequestOptionFlags {
   includeStreamUsage?: boolean;
+  promptCacheKey?: string;
 }
 
 export function applyRequestOptions(
@@ -481,6 +502,13 @@ export function applyRequestOptions(
       }
     } else if (!Object.prototype.hasOwnProperty.call(extraBody, 'stream_options')) {
       delete result.stream_options;
+    }
+    if (options?.promptCacheKey !== undefined) {
+      if (result.prompt_cache_key === undefined) {
+        result.prompt_cache_key = options.promptCacheKey;
+      }
+    } else if (!Object.prototype.hasOwnProperty.call(extraBody, 'prompt_cache_key')) {
+      delete result.prompt_cache_key;
     }
     if ('max_completion_tokens' in extraBody) delete result.max_tokens;
     else if ('max_tokens' in extraBody) delete result.max_completion_tokens;

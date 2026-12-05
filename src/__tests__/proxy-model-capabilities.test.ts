@@ -1065,6 +1065,101 @@ describe('IDE Cloud Code catalog and picker groups', () => {
     assertValidFetchAvailableModelsProtoJson(cloud);
   });
 
+  it('includes minimal and ultra suffixes in groupedModels in canonical order and strips their display labels', () => {
+    const modelsFixture = [
+      {
+        name: 'models/codex-6-2-sol-ultra',
+        displayName: 'Codex 6.2 Sol (ultra)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-ultra',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'ultra',
+      },
+      {
+        name: 'models/codex-6-2-sol-minimal',
+        displayName: 'Codex 6.2 Sol (minimal)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-minimal',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'minimal',
+      },
+      {
+        name: 'models/codex-6-2-sol-max',
+        displayName: 'Codex 6.2 Sol (max)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-max',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'max',
+      },
+      {
+        name: 'models/codex-6-2-sol-xhigh',
+        displayName: 'Codex 6.2 Sol (xhigh)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-xhigh',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'xhigh',
+      },
+      {
+        name: 'models/codex-6-2-sol-high',
+        displayName: 'Codex 6.2 Sol (high)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-high',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'high',
+      },
+      {
+        name: 'models/codex-6-2-sol-low',
+        displayName: 'Codex 6.2 Sol (low)',
+        provider: 'custom',
+        apiFormat: 'openai',
+        externalModelName: 'codex-6-2-sol-low',
+        apiUrl: 'http://localhost:57756/v1',
+        apiKey: '',
+        reasoningEffort: 'low',
+      },
+    ];
+    const cloud = requestModels(
+      '/v1internal:fetchAvailableModels',
+      { models: {}, agentModelSorts: [] },
+      undefined,
+      {},
+      { models: modelsFixture, captureHandler: () => {} },
+    ) as {
+      groupedModels?: Record<
+        string,
+        {
+          displayName: string;
+          supportedThinkingLevels: Array<{ thinkingSuffix: string; thinkingDisplayName: string }>;
+          defaultThinkingSuffix: string;
+        }
+      >;
+    };
+
+    expect(cloud.groupedModels?.['custom-codex-6-2-sol']).toEqual({
+      displayName: 'Codex 6.2 Sol',
+      supportedThinkingLevels: [
+        { thinkingSuffix: 'minimal', thinkingDisplayName: 'Minimal' },
+        { thinkingSuffix: 'low', thinkingDisplayName: 'Low' },
+        { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
+        { thinkingSuffix: 'xhigh', thinkingDisplayName: 'Extra' },
+        { thinkingSuffix: 'max', thinkingDisplayName: 'Max' },
+        { thinkingSuffix: 'ultra', thinkingDisplayName: 'Ultra' },
+      ],
+      defaultThinkingSuffix: 'high',
+    });
+    assertValidFetchAvailableModelsProtoJson(cloud);
+  });
+
   it('infers thinking support from explicit reasoning config on custom providers and modern model families while honoring supportsThinking: false', () => {
     const customModelsFixture: Array<Partial<CustomModel> & Record<string, unknown>> = [
       {

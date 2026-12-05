@@ -54,6 +54,46 @@ describe('bounded proxy diagnostics', () => {
     expect(snapshot.recentModels).toEqual(['models/test']);
   });
 
+  it.each([
+    { label: 'top-level alias', fields: { cached_tokens: 750 }, expected: 750 },
+    {
+      label: 'explicit nested zero',
+      fields: { prompt_tokens_details: { cached_tokens: 0 }, prompt_cache_hit_tokens: 500, cached_tokens: 750 },
+      expected: 0,
+    },
+    { label: 'DeepSeek alias priority', fields: { prompt_cache_hit_tokens: 500, cached_tokens: 750 }, expected: 500 },
+    {
+      label: 'valid top-level alias after invalid aliases',
+      fields: { prompt_tokens_details: { cached_tokens: -1 }, prompt_cache_hit_tokens: '500', cached_tokens: 750 },
+      expected: 750,
+    },
+    { label: 'explicit top-level zero', fields: { cached_tokens: 0 }, expected: 0 },
+    { label: 'invalid top-level alias', fields: { cached_tokens: -1 }, expected: undefined },
+    { label: 'missing cache usage', fields: {}, expected: undefined },
+  ])('records OpenAI prompt cache usage: $label', ({ fields, expected }) => {
+    const conversationId = 'cache-conversation';
+    const request = beginDiagnosticRequest({ model: 'models/test', provider: 'openai', stream: true, conversationId });
+    request.observe({ usage: { prompt_tokens: 1000, completion_tokens: 15, ...fields } }, 'openai');
+    request.finish({ outcome: 'succeeded' });
+
+    const { requests, summary } = getDiagnostics();
+    const latestUsage = latestMeasuredUsageForConversation(conversationId);
+    expect(requests[0]).toMatchObject({ inputTokens: 1000, outputTokens: 15 });
+    expect(latestUsage).toMatchObject({ inputTokens: 1000, outputTokens: 15 });
+    if (expected === undefined) {
+      expect(requests[0]).not.toHaveProperty('cachedTokens');
+      expect(latestUsage).not.toHaveProperty('cachedTokens');
+    } else {
+      expect(requests[0]).toHaveProperty('cachedTokens', expected);
+      expect(latestUsage).toHaveProperty('cachedTokens', expected);
+    }
+    expect(summary).toMatchObject({
+      inputTokens: 1000,
+      cachedTokens: expected ?? 0,
+      measuredCachedRequests: expected === undefined ? 0 : 1,
+    });
+  });
+
   it('combines Anthropic cache usage and final output without double counting events', () => {
     const request = beginDiagnosticRequest({ model: 'models/claude', provider: 'anthropic', stream: true });
     request.observe(
