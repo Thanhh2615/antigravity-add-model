@@ -36,6 +36,7 @@ export declare function estimateRequestTokens(body: GeminiBody): number;
 export declare function trimContext(body: GeminiBody, contextWindow?: number, maxOutputTokens?: number): GeminiBody;
 export interface RequestOptionFlags {
     includeStreamUsage?: boolean;
+    promptCacheKey?: string;
 }
 export declare function applyRequestOptions(payload: Record<string, unknown>, model: CustomModel, format: ApiFormat, stream: boolean, compactionEffort?: CompactionEffort, options?: RequestOptionFlags): Record<string, unknown>;
 export declare function parseRetryAfter(value: string | string[] | undefined, now?: number): number;

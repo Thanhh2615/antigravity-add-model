@@ -110,8 +110,25 @@ function stripCompetingReasoningKnobs(result) {
     }
     return reasoning;
 }
+function hasHttpsHost(apiUrl, expectedHost) {
+    if (typeof apiUrl !== 'string')
+        return false;
+    const trimmed = apiUrl.trim();
+    if (!trimmed)
+        return false;
+    try {
+        const parsed = new URL(trimmed);
+        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === expectedHost;
+    }
+    catch {
+        return false;
+    }
+}
 function isOpenRouterEndpoint(model) {
-    return model.provider === 'openrouter' || /^https:\/\/openrouter\.ai(?:\/|$)/i.test(model.apiUrl);
+    return model.provider === 'openrouter' || hasHttpsHost(model.apiUrl, 'openrouter.ai');
+}
+function isOfficialOpenAIEndpoint(model) {
+    return model.provider === 'openai' || hasHttpsHost(model.apiUrl, 'api.openai.com');
 }
 function mapEffortForOpenAI(model, effort, openRouter) {
     if (openRouter) {
@@ -119,8 +136,13 @@ function mapEffortForOpenAI(model, effort, openRouter) {
     }
     if (effort !== 'max' && effort !== 'ultra')
         return effort;
-    const name = (model.externalModelName || model.name).toLowerCase();
-    return /(?:^|\/)o(?:1|3|4)(?:$|-)/i.test(name) ? 'high' : 'xhigh';
+    if (Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.includes(effort)) {
+        return effort;
+    }
+    const name = (model.externalModelName || model.name || '').toLowerCase();
+    if (/(?:^|\/)o(?:1|3|4)(?:$|-)/i.test(name))
+        return 'high';
+    return isOfficialOpenAIEndpoint(model) ? 'xhigh' : effort;
 }
 function applyOpenAIReasoning(result, model, effort) {
     const reasoning = stripCompetingReasoningKnobs(result);
@@ -424,6 +446,14 @@ function applyRequestOptions(payload, model, format, stream, compactionEffort, o
         }
         else if (!Object.prototype.hasOwnProperty.call(extraBody, 'stream_options')) {
             delete result.stream_options;
+        }
+        if (options?.promptCacheKey !== undefined) {
+            if (result.prompt_cache_key === undefined) {
+                result.prompt_cache_key = options.promptCacheKey;
+            }
+        }
+        else if (!Object.prototype.hasOwnProperty.call(extraBody, 'prompt_cache_key')) {
+            delete result.prompt_cache_key;
         }
         if ('max_completion_tokens' in extraBody)
             delete result.max_tokens;

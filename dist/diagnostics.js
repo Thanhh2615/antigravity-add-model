@@ -87,7 +87,7 @@ function beginDiagnosticRequest(input) {
                 update('inputTokens', u.prompt_tokens);
                 update('outputTokens', u.completion_tokens);
                 const details = object(u.prompt_tokens_details);
-                update('cachedTokens', count(details.cached_tokens) ?? u.prompt_cache_hit_tokens);
+                update('cachedTokens', count(details.cached_tokens) ?? count(u.prompt_cache_hit_tokens) ?? u.cached_tokens);
                 update('thoughtTokens', object(u.completion_tokens_details).reasoning_tokens);
             }
             else if (format === 'anthropic') {

@@ -150,18 +150,23 @@ function mergeOrchestratorModelRoles(upstream, roles) {
         },
     };
 }
-const EFFORT_SUFFIX_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_SUFFIX_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORT_SUFFIX_PATTERN = EFFORT_SUFFIX_ORDER.join('|');
+const EFFORT_SLUG_REGEX = new RegExp(`^(.+)-(${EFFORT_SUFFIX_PATTERN})$`);
+const EFFORT_LABEL_REGEX = new RegExp(`\\s*\\((${EFFORT_SUFFIX_PATTERN})(?:\\s+thinking)?\\)\\s*$`, 'i');
 const THINKING_DISPLAY_NAME = {
+    minimal: 'Minimal',
     low: 'Low',
     medium: 'Medium',
     high: 'High',
     xhigh: 'Extra',
     max: 'Max',
+    ultra: 'Ultra',
 };
 function buildCustomGroupedModels(entries, existingGrouped) {
     const buckets = new Map();
     for (const entry of entries) {
-        const match = entry.slug.match(/^(.+)-(low|medium|high|xhigh|max)$/);
+        const match = entry.slug.match(EFFORT_SLUG_REGEX);
         if (!match)
             continue;
         const groupKey = match[1];
@@ -185,7 +190,7 @@ function buildCustomGroupedModels(entries, existingGrouped) {
         const rawLabel = typeof firstEntry.mapEntry.displayName === 'string' && firstEntry.mapEntry.displayName
             ? firstEntry.mapEntry.displayName
             : groupKey;
-        const stripped = rawLabel.replace(/\s*\((low|medium|high|xhigh|max)(?:\s+thinking)?\)\s*$/i, '').trim();
+        const stripped = rawLabel.replace(EFFORT_LABEL_REGEX, '').trim();
         const defaultThinkingSuffix = orderedSuffixes.includes('medium')
             ? 'medium'
             : orderedSuffixes.includes('high')

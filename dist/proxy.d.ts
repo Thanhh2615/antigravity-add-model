@@ -4,6 +4,7 @@
  * Intercepts model lists to inject user-defined custom models.
  */
 import * as http from 'http';
+type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 export interface CustomModel {
     name: string;
     displayName: string;
@@ -21,7 +22,9 @@ export interface CustomModel {
     nativeRoles?: import('./proxy/modelCatalog').NativeModelRole[];
     apiFormat?: import('./providers').ApiFormat;
     fallbackModels?: string[];
-    reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    reasoningEffort?: ReasoningEffort;
+    defaultReasoningEffort?: ReasoningEffort;
+    supportedReasoningEfforts?: ReasoningEffort[];
     compactionReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
     compactionThresholdPercent?: number;
     thinkingBudget?: number;
